@@ -11,7 +11,12 @@ defmodule WhatsApp do
     as the blob `sessions/<number>` of this app's own artifact, encrypted with AES-256-GCM under a key that is
     the Vault item `WhatsApp +<number>`. Only a server chosen to open its person's Vault can start the link again.
   - Which machine holds each link is the row of `links`: a link is started only where that says, so it's never
-    connected from two machines, and `move` changes it.
+    connected from two machines, and `move` changes it. Its `gen` goes up each time a machine starts it (`claim/3`)
+    and as it moves, so a machine and a `gen` are one start of it, and whatever a link does to what's kept, its session and how it ended, is done only while the row still says its
+    machine and its `gen`: a link that stopped, moved or was signed out meanwhile, or one late to be heard, changes
+    nothing. A signed-out account's row stays, as `signed_out`, so its `gen` never goes back. The session's blob says
+    which `gen` kept it and how many times (`WhatsApp.Link.Rules.stays?/2`), and a start keeps it again as its own
+    first, so a late one from an earlier start never replaces what a later one carries on from.
   """
   @behaviour OneCore.App
   alias WhatsApp.Link
@@ -32,7 +37,8 @@ defmodule WhatsApp do
     )
     """,
     "create index messages_by_chat on messages (account, chat, time)",
-    "create index messages_by_time on messages (account, time)"
+    "create index messages_by_time on messages (account, time)",
+    "alter table links add column gen integer not null default 0"
   ]
 
   @account %{
@@ -66,7 +72,7 @@ defmodule WhatsApp do
     qr: %{type: "string", description: "The QR code to scan on the phone, drawn in text"},
     code: %{type: ["string", "null"], description: "The code to type on the phone instead, given phone"}
   }
-  @link_states ~w(connecting connected disconnected restarting unreachable unlinked replaced)
+  @link_states ~w(connecting connected disconnected restarting unreachable unlinked)
 
   @impl true
   def requires do
@@ -333,7 +339,7 @@ defmodule WhatsApp do
       %{
         name: "move",
         description:
-          "Move a WhatsApp link to another of your devices that runs WhatsApp, without linking again: the phone's Linked devices list doesn't change, and its messages stay. Works when the device it's on is off. Says where it went.",
+          "Move a WhatsApp link to another of your devices that runs WhatsApp, without linking again: the phone's Linked devices list doesn't change, and its messages stay. Works when the device it's on is off, which stops it there once it's back. Says where it went.",
         inputs: %{
           type: "object",
           required: ["to"],
@@ -349,7 +355,7 @@ defmodule WhatsApp do
             device: %{type: ["string", "null"], description: "Where it is now"},
             stopped: %{
               type: "boolean",
-              description: "Whether it stopped where it was; one that wasn't up won't start it again there"
+              description: "Whether it stopped where it was; one that wasn't up stops it once it's back, and won't start it again there"
             }
           },
           required: ["account", "device", "stopped"]
@@ -386,7 +392,7 @@ defmodule WhatsApp do
   def call("status", _inputs, call) do
     {links, counts} =
       transaction(call, fn db ->
-        {query(db, "select * from links order by rowid"),
+        {query(db, "select * from links where state is not 'signed_out' order by rowid"),
          Map.new(
            query(
              db,
@@ -524,30 +530,46 @@ defmodule WhatsApp do
   def call("move", %{"to" => to} = inputs, call) do
     server = device(call, to)
 
-    {account, from, who} =
+    link =
       transaction(call, fn db ->
-        account = account!(db, inputs["account"])
-        link = link!(db, account)
-        if link["server"] == server, do: raise("+#{account} is linked on #{OneCore.Service.name(server)} already")
-        {account, link["server"], call.subject}
+        link = link!(db, account!(db, inputs["account"]))
+        if link["server"] == server, do: raise("+#{link["account"]} is linked on #{OneCore.Service.name(server)} already")
+        link
       end)
 
-    # Stopped where it was first, with its session kept, so it's never connected from two machines. A machine
-    # that isn't up can't be asked, and won't start it again when it's back: the links say where it is.
+    account = link["account"]
+
+    # Stopped where it was first, with its session kept. A machine that isn't up can't be asked: the row's new `gen`
+    # stops it there once it's back, at the latest when it next looks which links are its (`WhatsApp.Link`).
     stopped =
-      try do
-        OneCore.Service.call(call, Link, :stop, [account], from)
-        true
-      rescue
-        _ -> false
-      end
+      link["state"] != nil or
+        try do
+          OneCore.Service.call(call, Link, :stop, [account], link["server"])
+          true
+        rescue
+          _ -> false
+        end
 
-    transaction(
-      call,
-      &query(&1, "update links set server = ?, state = null, at = ? where account = ?", [server, now(), account])
-    )
+    moved =
+      transaction(
+        call,
+        &query(&1, "update links set server = ?, state = null, gen = gen + 1, at = ? where account = ? and gen = ? returning gen", [
+          server,
+          now(),
+          account,
+          link["gen"]
+        ])
+      )
 
-    OneCore.Service.call(call, Link, :start, [who, account], server)
+    if moved == [], do: raise("+#{account} changed on its device as it moved: nothing moved, so move it again")
+
+    # Its machine starts it by itself once it looks, if it isn't up now.
+    try do
+      OneCore.Service.call(call, Link, :start, [call.subject, account], server)
+    rescue
+      _ -> :later
+    end
+
     %{account: "+" <> account, device: OneCore.Service.name(server), stopped: stopped}
   end
 
@@ -562,13 +584,21 @@ defmodule WhatsApp do
       end
     end
 
+    # Signed out first, so nothing late from its link keeps anything again, then what was kept for it is deleted.
+    signed_out =
+      transaction(
+        call,
+        &query(&1, "update links set state = 'signed_out', at = ? where account = ? and gen = ? returning gen", [now(), link["account"], link["gen"]])
+      )
+
+    if signed_out == [], do: raise("+#{link["account"]} started again on its device as it was signed out: sign it out again")
+
     forget(call, link["account"])
-    transaction(call, &query(&1, "delete from links where account = ?", [link["account"]]))
     %{account: "+" <> link["account"]}
   end
 
   defp accounts(call) do
-    links = transaction(call, &query(&1, "select * from links order by rowid"))
+    links = transaction(call, &query(&1, "select * from links where state is not 'signed_out' order by rowid"))
     live = live(call, links)
 
     for link <- links do
@@ -589,19 +619,38 @@ defmodule WhatsApp do
   def changed(call), do: OneCore.Call.changed(call)
 
   @doc false
-  # The links this server holds, each with its session to carry on from. For `WhatsApp.Link`.
+  # The links this server holds, by account, as the database is now. For `WhatsApp.Link`.
   def here(call, server) do
-    accounts = transaction(call, &query(&1, "select account from links where server = ? and state is null", [server]))
-    for %{"account" => account} <- accounts, do: %{account: account, session: session(call, account)}
+    links = transaction(call, &query(&1, "select account from links where server = ? and state is null", [server]), latest: true)
+    for %{"account" => account} <- links, do: account
   end
 
   @doc false
-  # A link's session, as its program sent it out last, for it to carry on from.
-  def session(call, account) do
-    key = Base.decode64!(vault(call).value(call, item(account), "key"))
+  # Starts `account`'s link on `server`, if it's that server's: its `gen` goes up, and it's given with the session to
+  # carry on from, kept again as this start's, or nil where it isn't. For `WhatsApp.Link`.
+  def claim(call, account, server) do
+    claimed =
+      transaction(
+        call,
+        &query(&1, "update links set gen = gen + 1 where account = ? and server = ? and state is null returning gen", [account, server])
+      )
 
+    case claimed do
+      [] -> nil
+      [%{"gen" => gen}] ->
+        key = Base.decode64!(vault(call).value(call, item(account), "key"))
+        session = session(call, account, key)
+        seal(call, account, key, gen, 0, session)
+        %{gen: gen, session: session}
+    end
+  end
+
+  # A link's session, as its program sent it out last, for it to carry on from.
+  defp session(call, account, key) do
     case OneCore.Artifact.read(call.own, "sessions/#{account}") do
-      {:ok, <<iv::binary-12, tag::binary-16, sealed::binary>>, _tag} ->
+      {:ok, blob, _tag} ->
+        {_gen, _times, <<iv::binary-12, tag::binary-16, sealed::binary>>} = WhatsApp.Link.Rules.kept(blob)
+
         case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, sealed, account, tag, false) do
           :error -> raise "+#{account}'s session doesn't open with its key"
           session -> Base.encode64(session)
@@ -613,49 +662,59 @@ defmodule WhatsApp do
   end
 
   @doc false
-  # Keeps a link's session, as its program sent it out, encrypted under its key in the Vault: a link that's new
-  # gets its key and its row of `links` here.
-  def store_session(call, account, server, data) do
+  # Keeps a link's session, as its program sent it out for the `times`th time since it started, encrypted under its key
+  # in the Vault, while the link is still `server`'s at `gen`: false where it isn't, or a later start of it kept one,
+  # and the session kept is left as it is where it's newer. A link just linked has no `gen` yet: it gets its key, its blob and then its row here, and its
+  # `gen`, which it's given.
+  def store_session(call, account, server, nil, _times, data) do
     vault = vault(call)
 
-    live =
+    gen =
       transaction(call, fn db ->
-        case query(db, "select server from links where account = ? and state is null", [account]) do
-          [] ->
-            nil
-
-          [%{"server" => ^server}] ->
-            :here
-
-          [%{"server" => other}] ->
-            raise "+#{account} is linked on #{OneCore.Service.name(other)} already: whatsapp_move moves it"
+        case query(db, "select server, state, gen from links where account = ?", [account]) do
+          [%{"state" => nil, "server" => other}] -> raise "+#{account} is linked on #{OneCore.Service.name(other)} already: whatsapp_move moves it"
+          [%{"gen" => gen}] -> gen + 1
+          [] -> 1
         end
       end)
 
-    # A link that's new is ready, whatever its account needed of its person before.
-    key =
-      if live == :here do
-        Base.decode64!(vault.value(call, item(account), "key"))
-      else
-        key = :crypto.strong_rand_bytes(32)
-        vault.keep(call, item(account), %{"key" => Base.encode64(key)})
-        vault.state(call, item(account), :ready)
-        key
-      end
+    key = :crypto.strong_rand_bytes(32)
+    vault.keep(call, item(account), %{"key" => Base.encode64(key)})
+    seal(call, account, key, gen, 1, data)
 
+    linked =
+      transaction(call, fn db ->
+        query(
+          db,
+          "insert into links (account, server, gen, at) values (?, ?, ?, ?) on conflict (account) do update set server = excluded.server, state = null, gen = excluded.gen, at = excluded.at where links.gen = excluded.gen - 1 returning gen",
+          [account, server, gen, now()]
+        )
+      end)
+
+    if linked == [], do: raise("+#{account} was linked elsewhere as it was linked here")
+    # A link that's new is ready, whatever its account needed of its person before.
+    vault.state(call, item(account), :ready)
+    gen
+  end
+
+  def store_session(call, account, server, gen, times, data) do
+    owner =
+      transaction(
+        call,
+        &query(&1, "select 1 from links where account = ? and server = ? and gen = ? and state is null", [account, server, gen])
+      )
+
+    owner != [] and seal(call, account, Base.decode64!(vault(call).value(call, item(account), "key")), gen, times, data)
+  end
+
+  # The session encrypted, written where what's kept isn't as new (`WhatsApp.Link.Rules.stays?/2`): false where a later
+  # start of it kept one, so this one isn't its link now.
+  defp seal(call, account, key, gen, times, data) do
     iv = :crypto.strong_rand_bytes(12)
     {sealed, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, Base.decode64!(data), account, true)
-    put(call.own, "sessions/#{account}", iv <> tag <> sealed)
-
-    transaction(call, fn db ->
-      query(
-        db,
-        "insert into links (account, server, at) values (?, ?, ?) on conflict (account) do update set server = excluded.server, state = null, at = excluded.at",
-        [account, server, now()]
-      )
-    end)
-
-    :ok
+    blob = WhatsApp.Link.Rules.blob(gen, times, iv <> tag <> sealed)
+    kept = OneCore.Artifact.update(call.own, "sessions/#{account}", &if(&1 && WhatsApp.Link.Rules.stays?(&1, blob), do: &1, else: blob))
+    elem(WhatsApp.Link.Rules.kept(kept), 0) == gen
   end
 
   @doc false
@@ -666,11 +725,22 @@ defmodule WhatsApp do
   end
 
   @doc false
-  # A link that ended by itself: unlinked from the phone, whose session is then no use, or replaced by another copy of
-  # it, which stops it here. An account unlinked on the phone gets no messages until its person links it again, so
-  # its item says so in the Vault, with Sign In, and they're notified: what it kept stays, to carry on from.
-  def ended(call, account, how) do
-    if how == "unlinked" do
+  # A link unlinked from the phone, or by WhatsApp, whose session is then no use, while it's `server`'s at `gen`. An
+  # account unlinked gets no messages until its person links it again, so its item says so in the Vault, with Sign In,
+  # and they're notified: what it kept stays, to carry on from.
+  def ended(call, account, server, gen) do
+    ended =
+      transaction(
+        call,
+        &query(&1, "update links set state = 'unlinked', at = ? where account = ? and server = ? and gen = ? and state is null returning account", [
+          now(),
+          account,
+          server,
+          gen
+        ])
+      )
+
+    if ended != [] do
       OneCore.Artifact.remove(call.own, "sessions/#{account}")
       vault(call).state(call, item(account), :needs_action, "Unlinked on your phone", %{label: "Sign In", tool: "account", inputs: %{account: "+" <> account}})
 
@@ -681,7 +751,6 @@ defmodule WhatsApp do
       })
     end
 
-    transaction(call, &query(&1, "update links set state = ?, at = ? where account = ?", [how, now(), account]))
     :ok
   end
 
@@ -762,14 +831,6 @@ defmodule WhatsApp do
       why: "WhatsApp unlinked it, from the phone or by itself, and what was kept is deleted: link it again"
     }
 
-  defp how(%{"state" => "replaced", "at" => at}, _live, device),
-    do: %{
-      connected: false,
-      state: "replaced",
-      since: at * 1000,
-      why: "Stopped on #{device}, when another copy of this link connected elsewhere: sign it out, and link it again"
-    }
-
   defp how(link, live, device) do
     case live[link["server"]] do
       {:error, _why} ->
@@ -806,7 +867,7 @@ defmodule WhatsApp do
 
   # The account named by its number, or the first linked. With `named`, one must be named when there are several.
   defp account!(db, want, named \\ false) do
-    accounts = for %{"account" => a} <- query(db, "select account from links order by rowid"), do: a
+    accounts = for %{"account" => a} <- query(db, "select account from links where state is not 'signed_out' order by rowid"), do: a
     digits = digits(want || "")
 
     cond do
@@ -935,20 +996,9 @@ defmodule WhatsApp do
   defp vault(call), do: OneCore.Call.app(call, "vault")
   defp now, do: System.os_time(:second)
 
-  # A blob replaced whole, whatever was there.
-  defp put(artifact, name, data) do
-    case OneCore.Artifact.read(artifact, name) do
-      :absent ->
-        if OneCore.Artifact.write(artifact, name, data) == :ok, do: :ok, else: put(artifact, name, data)
-
-      {:ok, _, tag} ->
-        if OneCore.Artifact.replace(artifact, name, data, tag) == :ok, do: :ok, else: put(artifact, name, data)
-    end
-  end
-
-  defp transaction(call, fun) do
+  defp transaction(call, fun, options \\ []) do
     database = OneCore.Call.app(call, "database")
-    database.transaction(call, @schema, &fun.({database, &1}))
+    database.transaction(call, @schema, &fun.({database, &1}), options)
   end
 
   defp query({database, db}, sql, values \\ []), do: database.query(db, sql, values)

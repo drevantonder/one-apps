@@ -22,7 +22,7 @@ interface Account {
   account: string
   device: string
   ok: boolean
-  state: "connecting" | "connected" | "disconnected" | "restarting" | "unreachable" | "unlinked" | "replaced"
+  state: "connecting" | "connected" | "disconnected" | "restarting" | "unreachable" | "unlinked"
   why: string
   since?: number
 }
