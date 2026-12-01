@@ -1,47 +1,66 @@
 ---
 name: ai-gateway
-description: Read before asking an AI model something for a person or an app (reading a photo, sorting, summing up), when someone wants to add a model or an AI key, or to choose which model a job uses.
+description: Read before asking an AI model something for a person or an app (reading a photo, sorting, summing up), or when someone wants to add an AI provider or key, or to know which models they can use.
 metadata:
   title: "AI Gateway"
   subtitle: "Every AI model in one place"
-  about: "Use AI models on your own machines or online, all in one place. Add your AI keys once, and choose which model does which job."
+  about: "Use AI models on your own machines or online, all in one place. Add each AI key once, and every app can use it."
   category: AI
 ---
 
-AI Gateway asks AI models, text and images, in one shape whatever runs them: on the person's own machines, at
-Workers AI, or at any host that speaks OpenAI's chat completions.
+AI Gateway is an AI gateway, as Cloudflare's AI Gateway, LiteLLM and Agentgateway are: one OpenAI-compatible API for
+every provider, with the provider's key in the Vault. Whoever calls it names the model; it never picks one.
 
-- `chat` asks one. `messages` are OpenAI's, and an image goes in as a part, `{type: "image_url", image_url: {url:
-  "data:image/jpeg;base64,..."}}`. With `schema`, a JSON Schema, the answer keeps to it and `json` is that answer.
-  It says which `model` answered and where it `runs_on`.
-- Which model answers: `model` if given, else the models the `job` tries, in order, the first that's up. The job
-  is `vision` when there's an image and `chat` otherwise, unless you name another. With nothing set for it, a
-  model on the person's own machines answers, and never a hosted one.
-- `models` lists every model they can use, by where it runs (each machine of theirs, each hosted endpoint), with
-  whether that place is up and what each model does: `vision` takes images, `structured` keeps to a schema
-  (`null` when the endpoint doesn't say). It also lists what each job tries, and whose that list is.
-- `set` sets the models a job tries, in order. It's the person's own; for the network (`ONE_SUBJECT=network`) it's
-  everyone's, which theirs overrides. Set what they ask for, and say what you set.
+- `chat_completions` is OpenAI's chat completions API: the request (`model`, `messages`, `response_format`,
+  `max_tokens`, `temperature`, any other parameter the provider takes) is sent on as it is, and the answer is the
+  provider's chat completion as it is: `choices[0].message.content` is the answer, `usage` what it used. An image
+  is a part, `{type: "image_url", image_url: {url: "data:image/jpeg;base64,..."}}`. For an answer that keeps to a
+  JSON Schema, `response_format: {type: "json_schema", json_schema: {name: "answer", schema: {...}}}`, and read the
+  content as JSON. It answers once: no `stream`.
+- `model` is `<provider>/<model>`, as OpenCode and LiteLLM write it: `google/gemini-flash-latest`,
+  `anthropic/claude-sonnet-4-5`, `openrouter/anthropic/claude-sonnet-4.5`, `local/gemma4:12b`. What follows the
+  first `/` is the provider's own name for it.
+- Where a provider doesn't answer, says no, or is missing, it raises, saying what the provider said, with the
+  canonical code its HTTP status maps to (`UNAVAILABLE` for one that's down or overloaded, `RESOURCE_EXHAUSTED` for
+  a rate limit, `NOT_FOUND` for no such provider). Nothing is tried in its place.
+- `providers` lists the providers whoever asks can use, each with its models, as OpenAI's `/models` lists them (`id`,
+  `owned_by`, and OpenRouter's `architecture.input_modalities` and `supported_parameters` where the provider says),
+  whose Vault keeps its key (`owner`), and whether it's up. Choose a model from it, or ask the person which.
 
-Hosted models cost money per use, so they're used only once their person set them up and named them in a job,
-or you name one as `model` because they asked for it.
+A provider is one of two kinds:
 
-- A model on a machine of theirs comes from a model server already running there: Ollama, llama.cpp's
-  llama-server or LM Studio. AI Gateway's service `AiGateway.Local` talks to it, so it runs on that machine
-  (`services`, then `install_service`). Its models are `local/<model>`.
-- A hosted endpoint is a Vault item switched on for `ai-gateway`, with two fields: `url`, the address its chat
-  completions are under, not secret, and `api_key`, secret, with the endpoint's host as its site. Its models
-  are `<item>/<model>`. Ask for it with `vault_request` and `app: "ai-gateway"`. For Workers AI, the `url`
-  is `https://api.cloudflare.com/client/v4/accounts/<account id>/ai/v1`, the key is an API token that may use
-  Workers AI, and the site is `api.cloudflare.com`.
+- `local`: the model servers on the person's machines, Ollama, llama.cpp's llama-server or LM Studio, already
+  running there. AI Gateway's service `AiGateway.Local` talks to them, so it runs on that machine (`services`, then
+  `install_service`). They cost nothing.
+- Any other is a Vault item named as the provider, switched on for `ai-gateway`, with two fields: `url`, where its
+  OpenAI-compatible API is (its chat completions are at `<url>/chat/completions`), not secret, and `api_key`, secret,
+  with the API's host as its site. Name it as models.dev names the provider: `google`, `anthropic`, `openai`,
+  `openrouter`. It's looked for in the Vault of whoever the call is for (a person's, or a group's or the network's
+  where the call is for them), then the network's: a key the network keeps serves every app and agent in it, and a
+  person's own, by the same name, is used for them first. Ask for one with `vault_request`, `app: "ai-gateway"`, and
+  the `url` filled in:
 
-An app asks a model by requiring this app:
+| Provider | `url` | Site |
+|---|---|---|
+| `google` (Gemini API) | `https://generativelanguage.googleapis.com/v1beta/openai` | `generativelanguage.googleapis.com` |
+| `anthropic` | `https://api.anthropic.com/v1` | `api.anthropic.com` |
+| `openai` | `https://api.openai.com/v1` | `api.openai.com` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `openrouter.ai` |
+| `cloudflare` (AI Gateway) | `https://gateway.ai.cloudflare.com/v1/<account id>/<gateway>/compat` | `gateway.ai.cloudflare.com` |
+| `workers-ai` | `https://api.cloudflare.com/client/v4/accounts/<account id>/ai/v1` | `api.cloudflare.com` |
+
+Hosted models cost money per use: use one the person named, or one their app already uses, and say which.
+
+An app asks a model by requiring this app, and names the model it was written for:
 
     def requires, do: %{"ai-gateway" => "to sort your photos"}
 
     ai = OneCore.Call.app(call, "ai-gateway")
-    ai.chat(call, %{"messages" => messages, "schema" => schema})["json"]
+    %{"choices" => [%{"message" => %{"content" => content}} | _]} =
+      ai.chat_completions(call, %{"model" => "google/gemini-flash-latest", "messages" => messages, "response_format" => format})
 
-- `chat(call, request)` takes `chat`'s inputs by string keys and gives its answer, or raises with why each model
-  it tried didn't answer. Nothing may be up, so whatever uses it keeps working without an answer.
+- `chat_completions(call, request)` takes the tool's inputs by string keys and gives its answer, or raises. A
+  provider may have no key yet, or be down, so whatever uses it keeps working without an answer.
 - What a model says is its guess. Show it as one, and let the person change it.
+- Each completion is a span in Telemetry (`chat <model>`), and its tokens and cost, where the provider says,
+  are AI Gateway's spending there (`gen_ai.client.token.usage`, `gen_ai.client.cost`).

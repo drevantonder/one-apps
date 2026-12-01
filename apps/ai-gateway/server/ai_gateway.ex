@@ -20,6 +20,8 @@ defmodule AiGateway do
 
   # How long a model may take to answer, in seconds.
   @timeout 300
+  # How long a hosted one may, which is as long as the Vault waits for a site.
+  @fetch_timeout 120
 
   @impl true
   def icon, do: "icon.svg"
@@ -29,7 +31,7 @@ defmodule AiGateway do
   def own, do: :installed
 
   @impl true
-  def requires, do: %{"core" => ">= 0.37.184", "vault" => "to keep your AI keys"}
+  def requires, do: %{"core" => ">= 0.37.329", "vault" => "to keep your AI keys"}
 
   # What a person can see and change of it is on its page in Settings: which model each job uses, where models run and
   # which keys are set.
@@ -81,6 +83,88 @@ defmodule AiGateway do
             runs_on: %{type: "string", description: "Where it ran: a machine's name, or the Vault item of an endpoint"}
           },
           required: ["text", "model", "runs_on"]
+        }
+      },
+      %{
+        name: "chat_completions",
+        description:
+          "Creates a chat completion, as OpenAI's chat completions API does: asks the model you name (an LLM) to read a photo, sort, sum up or write. The request and the response are OpenAI's, whichever provider runs it",
+        inputs: %{
+          type: "object",
+          properties: %{
+            model: %{
+              type: "string",
+              description:
+                "<provider>/<model>, as `providers` lists them: local/<model> runs on your machines, and any other provider is a Vault item, such as google/gemini-flash-latest"
+            },
+            messages: %{
+              type: "array",
+              items: %{type: "object"},
+              description:
+                ~s(OpenAI's chat messages, each {role, content}. Content is text, or parts: {type: "text", text} and {type: "image_url", image_url: {url: "data:image/jpeg;base64,..."}})
+            },
+            response_format: %{
+              type: "object",
+              description:
+                ~s(OpenAI's: {"type": "json_schema", "json_schema": {"name": "answer", "schema": {...}}} for an answer that keeps to a JSON Schema)
+            },
+            max_tokens: %{type: "integer", description: "The most the answer may be, in tokens"},
+            temperature: %{type: "number", description: "0 for the same answer each time, higher for more varied ones"}
+          },
+          required: ["model", "messages"]
+        },
+        outputs: %{
+          type: "object",
+          description: "OpenAI's chat completion, as the provider answered it",
+          properties: %{
+            id: %{type: "string"},
+            model: %{type: "string"},
+            choices: %{type: "array", items: %{type: "object"}, description: "choices[0].message.content is the answer"},
+            usage: %{type: "object", description: "prompt_tokens, completion_tokens, and cost where the provider says it"}
+          },
+          required: ["choices"]
+        }
+      },
+      %{
+        name: "providers",
+        read_only: true,
+        description:
+          "The providers you can use and the models each has: local, your machines' model servers, and each AI key in the Vault (a Vault item with url and api_key, switched on for AI Gateway, yours or the network's)",
+        inputs: %{type: "object", properties: %{}},
+        outputs: %{
+          type: "object",
+          properties: %{
+            data: %{
+              type: "array",
+              items: %{
+                type: "object",
+                properties: %{
+                  id: %{type: "string", description: "What a model's id starts with: local, or the Vault item's name"},
+                  owner: %{type: "string", description: "Whose Vault keeps its key: users/<id>, groups/<name> or network"},
+                  url: %{type: "string", description: "Where its OpenAI-compatible API is"},
+                  up: %{type: "boolean", description: "Whether it answered"},
+                  problem: %{type: "string", description: "Why it isn't up, where it says"},
+                  machines: %{type: "array", items: %{type: "object"}, description: "local's: each machine, its name, whether it's up, when one that's off was last seen"},
+                  models: %{
+                    type: "array",
+                    description: "OpenAI's model objects, with what each takes as OpenRouter says it, where the provider says",
+                    items: %{
+                      type: "object",
+                      properties: %{
+                        id: %{type: "string", description: "<provider>/<model>, for chat_completions"},
+                        owned_by: %{type: "string"},
+                        architecture: %{type: "object", description: "input_modalities: text, image"},
+                        supported_parameters: %{type: "array", items: %{type: "string"}}
+                      },
+                      required: ["id"]
+                    }
+                  }
+                },
+                required: ["id", "up", "models"]
+              }
+            }
+          },
+          required: ["data"]
         }
       },
       %{
@@ -211,6 +295,43 @@ defmodule AiGateway do
     end
   end
 
+  def call("chat_completions", %{"model" => id} = request, call) do
+    {provider, model} = model!(id)
+    # A tool answers once, so the completion is asked for whole.
+    body = request |> Map.delete("stream") |> Map.put("model", model)
+    began = System.monotonic_time(:microsecond)
+    {status, answered} = completion(call, provider, model, body)
+    took = (System.monotonic_time(:microsecond) - began) / 1000
+
+    response =
+      with true <- status in 200..299, {:ok, %{"choices" => [_ | _]} = response} <- JSON.decode(answered),
+           do: response,
+           else: (_ -> nil)
+
+    why = if response == nil, do: problem(provider, status, answered)
+    attributes = %{"gen_ai.operation.name" => "chat", "gen_ai.provider.name" => provider, "gen_ai.request.model" => id}
+    record(call, [%{"name" => "chat #{id}", "attributes" => attributes, "took" => took, "error" => why}])
+
+    if response == nil,
+      do:
+        raise(OneCore.Status.Error,
+          code: code(status),
+          reason: "PROVIDER_ERROR",
+          domain: "ai-gateway",
+          metadata: %{"provider" => provider, "status" => to_string(status)},
+          message: why
+        )
+
+    used(call, id, response["usage"])
+    response
+  end
+
+  def call("providers", _inputs, call) do
+    # The Vault first: a server that can't open it passes the whole call to one that can.
+    hosted = for {owner, item} <- hosted(call), do: listing(owner(call, owner), item)
+    %{data: [local(call) | hosted]}
+  end
+
   def call("models", _inputs, call) do
     # The Vault first: a server that can't open it passes the whole call to one that can.
     hosted = for item <- items(call), do: hosted(call, item)
@@ -237,6 +358,176 @@ defmodule AiGateway do
 
     %{job: job, models: Enum.uniq(models), whose: if(call.subject == "network", do: "everyone's", else: "yours")}
   end
+
+  @doc """
+  Creates a chat completion, for an app that uses this one: `request` is OpenAI's chat completions request, by string
+  keys, with `model` as `<provider>/<model>`, and the answer is OpenAI's chat completion. Raises with what the provider
+  said where it didn't answer.
+
+      ai = OneCore.Call.app(call, "ai-gateway")
+      ai.chat_completions(call, %{"model" => "google/gemini-flash-latest", "messages" => [%{"role" => "user", "content" => "Hello"}]})
+  """
+  def chat_completions(%Call{} = call, request), do: Call.tool(call, "ai-gateway", "chat_completions", request)
+
+  # A model's id, as Agentgateway, Cloudflare's AI Gateway, OpenCode and LiteLLM write it: its provider, then the
+  # provider's own name for it, which may have / in it too (OpenRouter's anthropic/claude-sonnet-4.5).
+  defp model!(id) do
+    case String.split(id, "/", parts: 2) do
+      [provider, model] when provider != "" and model != "" ->
+        {provider, model}
+
+      _ ->
+        raise OneCore.Status.Error,
+          code: :invalid_argument,
+          reason: "MODEL_ID",
+          domain: "ai-gateway",
+          message: "#{id} isn't a model's id: it's <provider>/<model>, as `providers` lists them."
+    end
+  end
+
+  # Sends a completion to the provider: `{status, body}`, its HTTP status and what it said, or `{nil, why}` where it
+  # didn't answer.
+  defp completion(call, "local", model, body) do
+    case ask_machines(Service.servers(call, Local), call, model, body) do
+      %{"status" => status, "body" => answered} -> {status, answered}
+      %{"down" => why} -> {nil, why}
+    end
+  end
+
+  defp completion(call, provider, _model, body) do
+    {owner, item} = provider!(call, provider)
+    on = owner(call, owner)
+
+    request = %{
+      "item" => item,
+      "url" => endpoint(Call.app(on, "vault").value(on, item, "url")) <> "/chat/completions",
+      "method" => "post",
+      "headers" => %{"authorization" => "Bearer {{api_key}}", "content-type" => "application/json"},
+      "body" => JSON.encode!(body),
+      "timeout" => @fetch_timeout
+    }
+
+    %{"status" => status, "body" => answered} = Call.tool(on, "vault", "fetch", request)
+    {status, answered}
+  end
+
+  # The machines that have the model, this one first, until one answers.
+  defp ask_machines(servers, call, model, body) do
+    here = Enum.filter(servers, &(&1 == call.server))
+
+    Enum.reduce_while(here ++ (servers -- here), %{"down" => "No machine of yours that's up has #{model}"}, fn server, down ->
+      case (try do
+              Service.call(call, Local, :chat, [model, body], server)
+            rescue
+              problem in RuntimeError -> %{"down" => problem.message}
+            end) do
+        %{"status" => _} = answered -> {:halt, answered}
+        %{"down" => _} -> {:cont, down}
+      end
+    end)
+  end
+
+  # The provider named `name`: a Vault item switched on for this app, by that name, whatever its case, in the Vault
+  # of whoever the call is for, or else the network's, as `{owner, item}`.
+  defp provider!(call, name) do
+    Enum.find(hosted(call), fn {_owner, item} -> String.downcase(item) == String.downcase(name) end) ||
+      raise OneCore.Status.Error,
+        code: :not_found,
+        reason: "NO_PROVIDER",
+        domain: "ai-gateway",
+        message:
+          "There's no provider named #{name}: it's a Vault item named #{name}, with its url and api_key, switched on for AI Gateway. `providers` lists them."
+  end
+
+  # The Vault items switched on for this app, as `{owner, item}`: whoever the call is for's, then the network's,
+  # whose items by a name of theirs they don't see.
+  defp hosted(call) do
+    Enum.uniq([call.subject, "network"])
+    |> Enum.flat_map(fn owner -> for name <- items(owner(call, owner)), do: {owner, name} end)
+    |> Enum.uniq_by(fn {_owner, name} -> String.downcase(name) end)
+  end
+
+  # The call as it reaches `owner`'s Vault. The network's is reached as the network, as one of its scheduled jobs
+  # would: a key its owners switched on for AI Gateway serves everyone in it, as the network's OAuth clients do in
+  # the Vault, though its members don't reach its Vault themselves.
+  defp owner(call, "network"), do: %{call | subject: "network", actor: nil}
+  defp owner(call, owner), do: %{call | subject: owner}
+
+  # The models on whoever asks's machines, by machine: `local`.
+  defp local(call) do
+    machines =
+      Task.async_stream(Service.servers(call, Local), &machine(call, &1), timeout: :infinity)
+      |> Enum.map(fn {:ok, place} -> place end)
+
+    models =
+      for %{models: models} <- machines, %{"name" => name} = model <- models, uniq: true do
+        modalities = if is_boolean(model["vision"]), do: %{"input_modalities" => if(model["vision"], do: ["text", "image"], else: ["text"])}
+        Map.reject(%{"id" => "local/" <> name, "object" => "model", "owned_by" => "local", "architecture" => modalities, "supported_parameters" => ["response_format"]}, &(elem(&1, 1) == nil))
+      end
+
+    %{
+      id: "local",
+      up: Enum.any?(machines, & &1.up),
+      machines: for(place <- machines, do: Map.drop(place, [:models, :kind])),
+      models: Enum.uniq_by(models, & &1["id"])
+    }
+  end
+
+  # A Vault item's provider and its models, as it lists them at `/models`. Workers AI lists its own elsewhere, in
+  # OpenRouter's marketplace shape, which says what each takes and gives.
+  defp listing(call, item) do
+    place = hosted(call, item)
+    provider = %{id: item, owner: call.subject, up: place.up, models: for(m <- place.models, do: model(item, m))}
+    provider = if place[:problem], do: Map.put(provider, :problem, place.problem), else: provider
+
+    try do
+      Map.put(provider, :url, endpoint(Call.app(call, "vault").value(call, item, "url")))
+    rescue
+      RuntimeError -> provider
+    end
+  end
+
+  defp model(provider, listed) do
+    modalities = if is_boolean(listed["vision"]), do: %{"input_modalities" => if(listed["vision"], do: ["text", "image"], else: ["text"])}
+    parameters = if listed["structured"] == true, do: ["response_format"]
+
+    Map.reject(
+      %{"id" => "#{provider}/#{listed["name"]}", "object" => "model", "owned_by" => provider, "architecture" => modalities, "supported_parameters" => parameters},
+      &(elem(&1, 1) == nil)
+    )
+  end
+
+  # What a provider said where it gave no completion, for a person: its error's message where it says one.
+  defp problem(provider, nil, why), do: "#{provider} didn't answer: #{why}"
+
+  defp problem(provider, status, body) do
+    said =
+      case JSON.decode(body) do
+        {:ok, %{"error" => %{"message" => message}}} -> message
+        {:ok, %{"error" => message}} when is_binary(message) -> message
+        {:ok, %{"errors" => [%{"message" => message} | _]}} -> message
+        {:ok, %{"choices" => _}} -> "a completion with no choices"
+        _ -> String.slice(body, 0, 200)
+      end
+
+    "#{provider} answered #{status}: #{String.slice(said, 0, 300)}"
+  end
+
+  # An HTTP status as the canonical code it maps to (google/rpc/code.proto's table), so a caller knows whether asking
+  # again may help: a provider that didn't answer, or is overloaded or down, is UNAVAILABLE.
+  defp code(nil), do: :unavailable
+  defp code(400), do: :invalid_argument
+  defp code(401), do: :unauthenticated
+  defp code(403), do: :permission_denied
+  defp code(404), do: :not_found
+  defp code(409), do: :aborted
+  defp code(429), do: :resource_exhausted
+  defp code(501), do: :unimplemented
+  defp code(504), do: :deadline_exceeded
+  defp code(status) when status in [502, 503], do: :unavailable
+  defp code(status) when status in 200..299, do: :internal
+  defp code(status) when status >= 500, do: :internal
+  defp code(_status), do: :failed_precondition
 
   # Each model asked is a span of the call, as OpenTelemetry's conventions for AI name it: Telemetry shows how long
   # each took, and what each used.
