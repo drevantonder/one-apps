@@ -2,9 +2,9 @@ defmodule Messenger.Browser do
   @moduledoc """
   Holds Messenger's browser on its machine: the program `server/browser/`, run with Bun, which reads and sends in
   messenger.com through Playwright. An account's browser opens from its session, which the app keeps encrypted and
-  hands over as it makes the account this machine's (`Messenger.claim/3`), at a new `gen`; what the program sends back
+  hands over as it makes the account this machine's (`Messenger.claim/3`), at a new `epoch`; what the program sends back
   as that session changes, and once someone signs in, goes back to the app (`Messenger.store_session/5`), which keeps
-  it only while the account is still this machine's at that `gen`. A command for an account comes here while its row
+  it only while the account is still this machine's at that `epoch`. A command for an account comes here while its row
   names this machine, or where that one doesn't answer.
 
   Signing an account in is in one state at a time, which changes only as `@signing` says: `opening` (the window
@@ -44,7 +44,7 @@ defmodule Messenger.Browser do
   Runs one of the program's commands on `account` for `who`: `%{"ok" => answer}`, or `%{"error" => why, "code" =>
   code}`, `signed_out` when Messenger has signed it out.
   """
-  def run(service, who, account, command, gen \\ nil), do: GenServer.call(service, {:run, who, account, command, gen}, 180_000)
+  def run(service, who, account, command, epoch \\ nil), do: GenServer.call(service, {:run, who, account, command, epoch}, 180_000)
 
   @doc "Opens a window on this machine for `who` to sign in to Messenger as `account`."
   def sign_in(service, who, account), do: GenServer.call(service, {:sign_in, who, account}, 60_000)
@@ -59,15 +59,16 @@ defmodule Messenger.Browser do
   def init(_) do
     bun = System.find_executable("bun") || raise "This machine has no Bun to run Messenger's browser with"
 
-    {:ok, %{bun: bun, port: nil, buffer: "", waiting: %{}, request_id: 0, open: %{}, whos: %{}, signing: %{}},
+    {:ok, %{bun: bun, port: nil, buffer: "", waiting: %{}, request_id: 0, epochs: %{}, whos: %{}, signing: %{}},
      {:continue, :start}}
   end
 
-  # A newer version takes over what this one holds (`OneCore.Apps.Process`). One started by a version that didn't know
-  # which `gen` each account's browser was opened at starts again instead, as stopping does.
+  # A newer version takes over what this one holds (`OneCore.Apps.Process`). One started by a version whose browser
+  # program says an account's `gen` where this one's says its `epoch` (`epochs`, account by account) starts again
+  # instead, as stopping does, so its program is this version's.
   @impl GenServer
   def code_change(_old, state, _extra) do
-    if is_struct(state.open, MapSet), do: {:error, "started by a version that didn't know which gen each browser is at"}, else: {:ok, state}
+    if Map.has_key?(state, :epochs), do: {:ok, state}, else: {:error, "started by a version whose browser said gen, not epoch"}
   end
 
   @impl GenServer
@@ -88,17 +89,17 @@ defmodule Messenger.Browser do
   end
 
   @impl GenServer
-  # An account open here at the `gen` its row is at runs the command; else it's made this machine's, and opened from
+  # An account open here at the `epoch` its row is at runs the command; else it's made this machine's, and opened from
   # what's kept.
-  def handle_call({:run, who, account, command, gen}, from, state) do
+  def handle_call({:run, who, account, command, epoch}, from, state) do
     command = Map.put(command, "account", account)
     state = put_in(state.whos[account], who)
 
-    if Rules.serves?(state.open[account], gen) do
+    if Rules.serves?(state.epochs[account], epoch) do
       {:noreply, ask(state, command, {from, account, nil})}
     else
-      %{"gen" => gen, "session" => session} = OneCore.Service.app(self(), who, :claim, [account, OneCore.Service.server()])
-      {:noreply, ask(state, Map.merge(command, %{"state" => session, "gen" => gen}), {from, account, {:opens, gen}})}
+      %{"epoch" => epoch, "session" => session} = OneCore.Service.app(self(), who, :claim, [account, OneCore.Service.server()])
+      {:noreply, ask(state, Map.merge(command, %{"state" => session, "epoch" => epoch}), {from, account, {:opens, epoch}})}
     end
   rescue
     error -> {:reply, %{"error" => Exception.message(error)}, state}
@@ -145,15 +146,16 @@ defmodule Messenger.Browser do
     {{from, account, effect}, waiting} = Map.pop(state.waiting, id)
     GenServer.reply(from, Map.take(response, ["ok", "error", "code"]))
 
-    # An account's browser is open once a command opened it, and not once Messenger signed it out.
-    open =
+    # An account's browser is open, at the epoch it was opened at, once a command opened it, and not once Messenger
+    # signed it out.
+    epochs =
       cond do
-        response["code"] in ["signed_out", "no_session"] -> Map.delete(state.open, account)
-        match?({:opens, _gen}, effect) -> Map.put(state.open, account, elem(effect, 1))
-        true -> state.open
+        response["code"] in ["signed_out", "no_session"] -> Map.delete(state.epochs, account)
+        match?({:opens, _epoch}, effect) -> Map.put(state.epochs, account, elem(effect, 1))
+        true -> state.epochs
       end
 
-    state = %{state | waiting: waiting, open: open}
+    state = %{state | waiting: waiting, epochs: epochs}
 
     cond do
       effect != :signs_in -> state
@@ -162,15 +164,15 @@ defmodule Messenger.Browser do
     end
   end
 
-  defp handle_event(state, %{"event" => "session", "account" => account, "gen" => gen, "data" => data}) do
-    keep(state, account, gen, data)
-    if state.open[account] == gen, do: %{state | open: Map.delete(state.open, account)}, else: state
+  defp handle_event(state, %{"event" => "session", "account" => account, "epoch" => epoch, "data" => data}) do
+    keep(state, account, epoch, data)
+    if state.epochs[account] == epoch, do: %{state | epochs: Map.delete(state.epochs, account)}, else: state
   end
 
   defp handle_event(state, %{"event" => "signed_in", "account" => account, "data" => data}) do
     keep(state, account, nil, data)
     Logger.info("Messenger: #{account} is signed in")
-    step(%{state | open: Map.delete(state.open, account)}, account, "signed_in")
+    step(%{state | epochs: Map.delete(state.epochs, account)}, account, "signed_in")
   end
 
   defp handle_event(state, %{"event" => "not_signed_in", "account" => account} = event),
@@ -193,9 +195,9 @@ defmodule Messenger.Browser do
     Task.start(fn -> OneCore.Service.app(service, who, :changed) end)
   end
 
-  # Kept by the app only while the account is still this machine's, at `gen`.
-  defp keep(state, account, gen, data) do
-    if !OneCore.Service.app(self(), state.whos[account], :store_session, [account, OneCore.Service.server(), gen, data]),
+  # Kept by the app only while the account is still this machine's, at `epoch`.
+  defp keep(state, account, epoch, data) do
+    if !OneCore.Service.app(self(), state.whos[account], :store_session, [account, OneCore.Service.server(), epoch, data]),
       do: Logger.warning("Messenger: #{account}'s session here wasn't kept, as it's another machine's now")
   rescue
     error -> Logger.warning("Messenger: #{account}'s session wasn't kept: #{Exception.message(error)}")

@@ -5,7 +5,7 @@ defmodule WhatsApp.Link.Rules do
   (`apps/whatsapp/server/checks/owner.exs`): which links a machine starts and stops, and which session kept is the
   newest.
 
-  A link runs only on the machine its row of `links` names, at the `gen` it started at (`WhatsApp.claim/3`). Each
+  A link runs only on the machine its row of `links` names, at the `epoch` it started at (`WhatsApp.claim/3`). Each
   machine looks which links are its as it starts, every minute, and a few seconds after one stopped by itself, and
   makes what runs there match: one that's its and doesn't run starts, from its session, and one that runs and isn't
   its stops. So a link moved or signed out while its machine was off or unreachable stops there once it's back, and
@@ -46,17 +46,17 @@ defmodule WhatsApp.Link.Rules do
 
   @magic "WhatsApp session 2\n"
 
-  @doc "A session's blob: which `gen` kept it, the `times`th time, then the session as sealed."
-  def blob(gen, times, sealed), do: @magic <> <<gen::64, times::64>> <> sealed
+  @doc "A session's blob: which `epoch` kept it, the `times`th time, then the session as sealed."
+  def blob(epoch, times, sealed), do: @magic <> <<epoch::64, times::64>> <> sealed
 
-  @doc "A blob's `gen`, times kept and sealed session. One kept before blobs said is the oldest."
-  def kept(@magic <> <<gen::64, times::64, sealed::binary>>), do: {gen, times, sealed}
+  @doc "A blob's `epoch`, times kept and sealed session. One kept before blobs said is the oldest."
+  def kept(@magic <> <<epoch::64, times::64, sealed::binary>>), do: {epoch, times, sealed}
   def kept(sealed), do: {0, 0, sealed}
 
   @doc "Whether `was`, the blob kept, stays where `blob` comes: it does where it's as new or newer."
   def stays?(was, blob) do
-    {gen, times, _} = kept(was)
-    {new_gen, new_times, _} = kept(blob)
-    {gen, times} >= {new_gen, new_times}
+    {epoch, times, _} = kept(was)
+    {new_epoch, new_times, _} = kept(blob)
+    {epoch, times} >= {new_epoch, new_times}
   end
 end

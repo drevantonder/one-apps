@@ -6,7 +6,7 @@
 // same id and `ok` or `error`. An account's browser is a context of its own, opened from its session, `state`:
 // Playwright's storage state, its cookies, local storage and IndexedDB, where Messenger keeps the keys to its
 // encrypted chats. Nothing of it is written to disk. A context left alone for 5 minutes closes, and its session,
-// as it is then, goes out as the event `session`, with the `gen` it was opened at, for the service to keep encrypted.
+// as it is then, goes out as the event `session`, with the `epoch` it was opened at, for the service to keep encrypted.
 // A command given a `state` opens the account's context from it, the one open before closing first. Signing in opens a window the
 // person signs in in, and its session goes out once the chat list shows. It ends when its input closes.
 import { chromium } from "playwright-core"
@@ -41,14 +41,14 @@ async function launch(headless) {
 /// Each account's open context and page, and when it was last used.
 const open = new Map()
 
-async function page(account, state, gen) {
+async function page(account, state, epoch) {
   if (state) await close(account)
   let held = open.get(account)
   if (!held) {
     if (!state) throw Object.assign(new Error("no session"), { code: "no_session" })
     browser ??= await launch(true)
     const context = await browser.newContext({ storageState: JSON.parse(state), viewport: { width: 1280, height: 900 } })
-    held = { context, page: await context.newPage(), dirty: true, gen }
+    held = { context, page: await context.newPage(), dirty: true, epoch }
     open.set(account, held)
   }
   held.used = Date.now()
@@ -61,7 +61,7 @@ async function close(account) {
   open.delete(account)
   const state = await held.context.storageState({ indexedDB: true })
   await held.context.close()
-  emit({ event: "session", account, gen: held.gen, data: JSON.stringify(state) })
+  emit({ event: "session", account, epoch: held.epoch, data: JSON.stringify(state) })
 }
 
 // Closed in its turn, as a command would be, so never under one that's running.
@@ -159,15 +159,15 @@ async function openChat(held, chats, c) {
 }
 
 const commands = {
-  async chats({ account, state, gen, unread }) {
-    const held = await page(account, state, gen)
+  async chats({ account, state, epoch, unread }) {
+    const held = await page(account, state, epoch)
     const chats = (await list(held)).filter((c) => !unread || c.unread)
     return { chats: chats.map((c) => ({ chat: c.name, unread: c.unread, time: c.time, last: c.last })) }
   },
 
-  async read({ account, state, gen, chat }) {
+  async read({ account, state, epoch, chat }) {
     if (!chat?.trim()) throw new Refusal("which chat?")
-    const held = await page(account, state, gen)
+    const held = await page(account, state, epoch)
     const chats = await list(held)
     const c = pick(chats, chat)
     if (!c) throw new Refusal(`no recent chat called ${JSON.stringify(chat)}; recent chats: ${chats.map((c) => c.name).join("; ")}`)
@@ -192,9 +192,9 @@ const commands = {
     return read
   },
 
-  async search({ account, state, gen, query }) {
+  async search({ account, state, epoch, query }) {
     if (!query?.trim()) throw new Refusal("what to search for?")
-    const held = await page(account, state, gen)
+    const held = await page(account, state, epoch)
     await list(held)
     held.dirty = true
     await held.page.getByRole("combobox", { name: "Search Messenger" }).fill(query)
@@ -210,9 +210,9 @@ const commands = {
 
   /// Sends to a recent chat, or else to the one person Messenger suggests whose name is exactly `chat`. Anything
   /// less certain is refused, so a message never goes to the wrong person.
-  async send({ account, state, gen, chat, text }) {
+  async send({ account, state, epoch, chat, text }) {
     if (!chat?.trim() || !text?.trim()) throw new Refusal("chat and text are required")
-    const held = await page(account, state, gen)
+    const held = await page(account, state, epoch)
     const chats = await list(held)
     const c = pick(chats, chat)
     let name

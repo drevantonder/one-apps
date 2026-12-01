@@ -1,23 +1,24 @@
-# One machine holds a WhatsApp link, in every order: `ONE_APP=<a checkout of the One App> elixir apps/whatsapp/server/checks/owner.exs`.
+# One machine holds a WhatsApp link, in every interleaving:
+# `ONE_APP=<a checkout of the One App> elixir apps/whatsapp/server/checks/owner.exs`.
 #
 # Two machines, a and b, run WhatsApp's service. The real app (`WhatsApp`: `move`, `sign_out`, `claim`, `here`,
-# `store_session`, `ended`) runs over the explorer's SQLite stand-in for its database and its bucket, with a Vault
+# `store_session`, `ended`) runs over the model checker's SQLite fake for its database and its bucket, with a Vault
 # that's one step a call, and each machine's service does as `WhatsApp.Link` does, by `WhatsApp.Link.Rules`: it starts
 # a link only where the app says it's its own (`claim`), looks which are its and makes what runs match, keeps its
-# session as its program sends it out, stops it for `move` and signs it out for `sign_out`. The world may stop a
-# request at any step, lose an ask of a machine or of the bucket or its answer, hold one up or send it twice, and
-# take a machine down and back (`checks/promises.exs`). A session's content says which start of it kept it, and
+# session as its program sends it out, stops it for `move` and signs it out for `sign_out`. The environment may stop
+# a request at any step, lose an ask of a machine or of the bucket or its answer, hold one up or send it twice, and
+# take a machine down and back (`checks/assumptions.exs`). A session's content says which start of it kept it, and
 # how many times, so what each start carried on from is known.
 #
-# After each order:
-# - a copy at the `gen` its row is at runs only on the machine the row names, and only while it's live; and no copy
+# After each interleaving:
+# - a copy at the `epoch` its row is at runs only on the machine the row names, and only while it's live; and no copy
 #   whose row had moved on keeps its session;
 # - the session kept is never older than one the app said it kept, and a link starts from no older than one kept
 #   while its row still named the copy that kept it;
 # - once each machine that's up has looked which links are its, exactly the machine its row names runs it, if that's
 #   up, and no other does;
 # - an account signed out is gone for good: no row that starts it, no key in the Vault, and nothing runs it.
-root = System.get_env("ONE_APP") || raise "ONE_APP: a checkout of the One App, for its explorer and bucket"
+root = System.get_env("ONE_APP") || raise "ONE_APP: a checkout of the One App, for its model checker and bucket"
 app = Path.expand("..", __DIR__)
 Mix.install([{:explore, path: Path.join(root, "tooling/explore")}, {:fuse, "~> 2.5"}, {:exqlite, "~> 0.43"}])
 
@@ -72,8 +73,8 @@ call = struct(OneCore.Call, subject: "users/alice", own: struct(OneCore.Artifact
 :persistent_term.put(:call, call)
 
 # What each machine's `WhatsApp.Link` holds: whether it's up, the links running there (each with the start, its
-# `gen`, it is, and how many times it has kept its session) and those waiting to start again. A session is the
-# start and keep that made it, `"gen.times"`.
+# `epoch`, it is, and how many times it has kept its session) and those waiting to start again. A session is the
+# start and keep that made it, `"epoch.times"`.
 defmodule Machine do
   alias WhatsApp.Link.Rules
   def get(server), do: :ets.lookup_element(:world, {:machine, server}, 2)
@@ -82,12 +83,12 @@ defmodule Machine do
   defp note(key, value), do: :ets.insert(:world, {key, [value | with([{_, was}] <- :ets.lookup(:world, key), do: was, else: (_ -> []))]})
   def notes(key), do: with([{_, was}] <- :ets.lookup(:world, key), do: was, else: (_ -> []))
 
-  def session(gen, times), do: Base.encode64("#{gen}.#{times}")
-  def row, do: Explore.Database.query(nil, "select server, gen, state from links", []) |> hd()
+  def session(epoch, times), do: Base.encode64("#{epoch}.#{times}")
+  def row, do: Explore.Database.query(nil, "select server, epoch, state from links", []) |> hd()
 
   defp version(session) do
-    [gen, times] = session |> Base.decode64!() |> String.split(".") |> Enum.map(&String.to_integer/1)
-    {gen, times}
+    [epoch, times] = session |> Base.decode64!() |> String.split(".") |> Enum.map(&String.to_integer/1)
+    {epoch, times}
   end
 
   # `Link.reconcile/1`.
@@ -109,13 +110,13 @@ defmodule Machine do
       nil ->
         put(server, %{get(server) | restarting: MapSet.delete(get(server).restarting, account)})
 
-      %{session: session, gen: gen} ->
+      %{session: session, epoch: epoch} ->
         from = version(session)
-        if from < kept, do: note(:broken, "#{server} started at #{gen} from #{inspect(from)}, older than #{inspect(kept)}, which was kept")
+        if from < kept, do: note(:broken, "#{server} started at #{epoch} from #{inspect(from)}, older than #{inspect(kept)}, which was kept")
         # The start keeps it again as its own: what it says is the same, and it's sealed as this start's.
-        note(:sealed, {gen, 0})
+        note(:sealed, {epoch, 0})
         machine = get(server)
-        if machine.up, do: put(server, %{machine | running: Map.put(machine.running, account, %{gen: gen, times: 0}), restarting: MapSet.delete(machine.restarting, account)})
+        if machine.up, do: put(server, %{machine | running: Map.put(machine.running, account, %{epoch: epoch, times: 0}), restarting: MapSet.delete(machine.restarting, account)})
     end
 
     :ok
@@ -128,25 +129,25 @@ defmodule Machine do
     Explore.step("#{server}'s program sends its session", {:write, {:machine, server}})
     machine = get(server)
 
-    with %{gen: gen, times: times} <- machine.running[account] do
+    with %{epoch: epoch, times: times} <- machine.running[account] do
       put(server, put_in(machine.running[account].times, times + 1))
-      moved = row() != %{"server" => server, "gen" => gen, "state" => nil}
+      moved = row() != %{"server" => server, "epoch" => epoch, "state" => nil}
 
       cond do
-        not WhatsApp.store_session(call(), account, server, gen, times + 1, session(gen, times + 1)) ->
+        not WhatsApp.store_session(call(), account, server, epoch, times + 1, session(epoch, times + 1)) ->
           put(server, %{get(server) | running: Map.delete(get(server).running, account)})
 
         moved ->
-          note(:broken, "#{server} kept its session at #{gen} after its row had moved on")
+          note(:broken, "#{server} kept its session at #{epoch} after its row had moved on")
 
         # Kept while it's still its row's: a start after it carries on from it. One a later start superseded as it
-        # was kept, its copy not stopped first, is the old copy's loss.
-        row() == %{"server" => server, "gen" => gen, "state" => nil} ->
-          note(:kept, {gen, times + 1})
-          note(:sealed, {gen, times + 1})
+        # was kept, its copy not stopped first, is a stale owner's loss.
+        row() == %{"server" => server, "epoch" => epoch, "state" => nil} ->
+          note(:kept, {epoch, times + 1})
+          note(:sealed, {epoch, times + 1})
 
         true ->
-          note(:sealed, {gen, times + 1})
+          note(:sealed, {epoch, times + 1})
       end
     end
 
@@ -223,7 +224,7 @@ world = fn ->
 
   # a linked the phone, and its link runs there: it kept its session once.
   Explore.once(fn -> 1 = WhatsApp.store_session(call, account, "a", nil, 1, Machine.session(1, 1)) end)
-  :ets.insert(:world, {{:machine, "a"}, %{up: true, running: %{account => %{gen: 1, times: 1}}, restarting: MapSet.new()}})
+  :ets.insert(:world, {{:machine, "a"}, %{up: true, running: %{account => %{epoch: 1, times: 1}}, restarting: MapSet.new()}})
   :ets.insert(:world, {:kept, [{1, 1}]})
   :ets.insert(:world, {:sealed, [{1, 1}]})
 end
@@ -243,10 +244,10 @@ always = fn run ->
   [row] = rows.()
   signed_out = Enum.any?(run.results, &match?({:sign_out, {:ok, _}}, &1))
 
-  # A machine and a `gen` are one start of it: a copy at the row's `gen` runs only where the row says, while it's live.
+  # A machine and an `epoch` are one start of it: a copy at the row's `epoch` runs only where the row says, while it's live.
   astray =
-    for server <- ~w(a b), %{gen: gen} <- [Machine.get(server).running[account]], gen == row["gen"], server != row["server"] or row["state"] != nil,
-        do: "#{server} runs it at #{gen}, and its row says #{row["server"]} (#{row["state"] || "live"}) at #{row["gen"]}"
+    for server <- ~w(a b), %{epoch: epoch} <- [Machine.get(server).running[account]], epoch == row["epoch"], server != row["server"] or row["state"] != nil,
+        do: "#{server} runs it at #{epoch}, and its row says #{row["server"]} (#{row["state"] || "live"}) at #{row["epoch"]}"
 
   # Each machine that's up looks which links are its, as it does every minute.
   for server <- ~w(a b), Machine.get(server).up, do: Machine.reconcile(server)
@@ -257,7 +258,7 @@ always = fn run ->
     broken != [] -> hd(broken)
     astray != [] -> hd(astray)
     blob && row["state"] == nil && blob < sealed -> "the session kept is #{inspect(blob)}, older than #{inspect(sealed)}, which was kept"
-    runs != owner -> "#{inspect(runs)} run it, and its row says #{row["server"]} (#{row["state"] || "live"}, gen #{row["gen"]})"
+    runs != owner -> "#{inspect(runs)} run it, and its row says #{row["server"]} (#{row["state"] || "live"}, epoch #{row["epoch"]})"
     signed_out and row["state"] != "signed_out" -> "signed out, and its row is #{row["state"] || "live"}"
     signed_out and :ets.lookup(:world, {:vault, "WhatsApp +#{account}"}) != [] -> "signed out, and its key is still in the Vault"
     true -> nil
@@ -278,7 +279,7 @@ Explore.main([
     requests: %{move: move.("b"), keeps: keeps.("a"), restarts: restarts.("a")},
     crashes: 1,
     loses: 1,
-    switches: 2,
+    preemptions: 2,
     always: always
   },
   %{
@@ -287,7 +288,7 @@ Explore.main([
     requests: %{move: move.("b"), down: down_and_back.("a"), keeps: keeps.("a")},
     crashes: 1,
     loses: 1,
-    switches: 2,
+    preemptions: 2,
     always: always
   },
   %{
@@ -296,7 +297,7 @@ Explore.main([
     requests: %{move: fn world -> move.("b").(world) && move.("a").(world) end, keeps: keeps.("a")},
     crashes: 1,
     loses: 1,
-    switches: 3,
+    preemptions: 3,
     always: always
   },
   %{

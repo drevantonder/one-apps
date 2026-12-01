@@ -11,12 +11,13 @@ defmodule WhatsApp do
     as the blob `sessions/<number>` of this app's own artifact, encrypted with AES-256-GCM under a key that is
     the Vault item `WhatsApp +<number>`. Only a server chosen to open its person's Vault can start the link again.
   - Which machine holds each link is the row of `links`: a link is started only where that says, so it's never
-    connected from two machines, and `move` changes it. Its `gen` goes up each time a machine starts it (`claim/3`)
-    and as it moves, so a machine and a `gen` are one start of it, and whatever a link does to what's kept, its session and how it ended, is done only while the row still says its
-    machine and its `gen`: a link that stopped, moved or was signed out meanwhile, or one late to be heard, changes
-    nothing. A signed-out account's row stays, as `signed_out`, so its `gen` never goes back. The session's blob says
-    which `gen` kept it and how many times (`WhatsApp.Link.Rules.stays?/2`), and a start keeps it again as its own
-    first, so a late one from an earlier start never replaces what a later one carries on from.
+    connected from two machines, and `move` changes it. Its `epoch`, a fencing token, goes up each time a machine
+    starts it (`claim/3`) and as it moves, so a machine and an `epoch` are one start of it, and whatever a link does
+    to what's kept, its session and how it ended, is done only while the row still says its machine and its `epoch`: a
+    link that stopped, moved or was signed out meanwhile, or one late to be heard, changes nothing. A signed-out
+    account's row stays, as `signed_out`, so its `epoch` never goes back. The session's blob says which `epoch` kept
+    it and how many times (`WhatsApp.Link.Rules.stays?/2`), and a start keeps it again as its own first, so one from a
+    stale owner never replaces what a later one carries on from.
   """
   @behaviour OneCore.App
   alias WhatsApp.Link
@@ -38,7 +39,8 @@ defmodule WhatsApp do
     """,
     "create index messages_by_chat on messages (account, chat, time)",
     "create index messages_by_time on messages (account, time)",
-    "alter table links add column gen integer not null default 0"
+    "alter table links add column gen integer not null default 0",
+    "alter table links rename column gen to epoch"
   ]
 
   @account %{
@@ -539,7 +541,7 @@ defmodule WhatsApp do
 
     account = link["account"]
 
-    # Stopped where it was first, with its session kept. A machine that isn't up can't be asked: the row's new `gen`
+    # Stopped where it was first, with its session kept. A machine that isn't up can't be asked: the row's new `epoch`
     # stops it there once it's back, at the latest when it next looks which links are its (`WhatsApp.Link`).
     stopped =
       link["state"] != nil or
@@ -553,11 +555,11 @@ defmodule WhatsApp do
     moved =
       transaction(
         call,
-        &query(&1, "update links set server = ?, state = null, gen = gen + 1, at = ? where account = ? and gen = ? returning gen", [
+        &query(&1, "update links set server = ?, state = null, epoch = epoch + 1, at = ? where account = ? and epoch = ? returning epoch", [
           server,
           now(),
           account,
-          link["gen"]
+          link["epoch"]
         ])
       )
 
@@ -584,11 +586,11 @@ defmodule WhatsApp do
       end
     end
 
-    # Signed out first, so nothing late from its link keeps anything again, then what was kept for it is deleted.
+    # Signed out first, so no stale owner keeps anything again, then what was kept for it is deleted.
     signed_out =
       transaction(
         call,
-        &query(&1, "update links set state = 'signed_out', at = ? where account = ? and gen = ? returning gen", [now(), link["account"], link["gen"]])
+        &query(&1, "update links set state = 'signed_out', at = ? where account = ? and epoch = ? returning epoch", [now(), link["account"], link["epoch"]])
       )
 
     if signed_out == [], do: raise("+#{link["account"]} started again on its device as it was signed out: sign it out again")
@@ -626,22 +628,22 @@ defmodule WhatsApp do
   end
 
   @doc false
-  # Starts `account`'s link on `server`, if it's that server's: its `gen` goes up, and it's given with the session to
+  # Starts `account`'s link on `server`, if it's that server's: its `epoch` goes up, and it's given with the session to
   # carry on from, kept again as this start's, or nil where it isn't. For `WhatsApp.Link`.
   def claim(call, account, server) do
     claimed =
       transaction(
         call,
-        &query(&1, "update links set gen = gen + 1 where account = ? and server = ? and state is null returning gen", [account, server])
+        &query(&1, "update links set epoch = epoch + 1 where account = ? and server = ? and state is null returning epoch", [account, server])
       )
 
     case claimed do
       [] -> nil
-      [%{"gen" => gen}] ->
+      [%{"epoch" => epoch}] ->
         key = Base.decode64!(vault(call).value(call, item(account), "key"))
         session = session(call, account, key)
-        seal(call, account, key, gen, 0, session)
-        %{gen: gen, session: session}
+        seal(call, account, key, epoch, 0, session)
+        %{epoch: epoch, session: session}
     end
   end
 
@@ -649,7 +651,7 @@ defmodule WhatsApp do
   defp session(call, account, key) do
     case OneCore.Artifact.read(call.own, "sessions/#{account}") do
       {:ok, blob, _tag} ->
-        {_gen, _times, <<iv::binary-12, tag::binary-16, sealed::binary>>} = WhatsApp.Link.Rules.kept(blob)
+        {_epoch, _times, <<iv::binary-12, tag::binary-16, sealed::binary>>} = WhatsApp.Link.Rules.kept(blob)
 
         case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, sealed, account, tag, false) do
           :error -> raise "+#{account}'s session doesn't open with its key"
@@ -663,58 +665,58 @@ defmodule WhatsApp do
 
   @doc false
   # Keeps a link's session, as its program sent it out for the `times`th time since it started, encrypted under its key
-  # in the Vault, while the link is still `server`'s at `gen`: false where it isn't, or a later start of it kept one,
-  # and the session kept is left as it is where it's newer. A link just linked has no `gen` yet: it gets its key, its blob and then its row here, and its
-  # `gen`, which it's given.
+  # in the Vault, while the link is still `server`'s at `epoch`: false where it isn't, or a later start of it kept one,
+  # and the session kept is left as it is where it's newer. A link just linked has no `epoch` yet: it gets its key, its blob and then its row here, and its
+  # `epoch`, which it's given.
   def store_session(call, account, server, nil, _times, data) do
     vault = vault(call)
 
-    gen =
+    epoch =
       transaction(call, fn db ->
-        case query(db, "select server, state, gen from links where account = ?", [account]) do
+        case query(db, "select server, state, epoch from links where account = ?", [account]) do
           [%{"state" => nil, "server" => other}] -> raise "+#{account} is linked on #{OneCore.Service.name(other)} already: whatsapp_move moves it"
-          [%{"gen" => gen}] -> gen + 1
+          [%{"epoch" => epoch}] -> epoch + 1
           [] -> 1
         end
       end)
 
     key = :crypto.strong_rand_bytes(32)
     vault.keep(call, item(account), %{"key" => Base.encode64(key)})
-    seal(call, account, key, gen, 1, data)
+    seal(call, account, key, epoch, 1, data)
 
     linked =
       transaction(call, fn db ->
         query(
           db,
-          "insert into links (account, server, gen, at) values (?, ?, ?, ?) on conflict (account) do update set server = excluded.server, state = null, gen = excluded.gen, at = excluded.at where links.gen = excluded.gen - 1 returning gen",
-          [account, server, gen, now()]
+          "insert into links (account, server, epoch, at) values (?, ?, ?, ?) on conflict (account) do update set server = excluded.server, state = null, epoch = excluded.epoch, at = excluded.at where links.epoch = excluded.epoch - 1 returning epoch",
+          [account, server, epoch, now()]
         )
       end)
 
     if linked == [], do: raise("+#{account} was linked elsewhere as it was linked here")
     # A link that's new is ready, whatever its account needed of its person before.
     vault.state(call, item(account), :ready)
-    gen
+    epoch
   end
 
-  def store_session(call, account, server, gen, times, data) do
+  def store_session(call, account, server, epoch, times, data) do
     owner =
       transaction(
         call,
-        &query(&1, "select 1 from links where account = ? and server = ? and gen = ? and state is null", [account, server, gen])
+        &query(&1, "select 1 from links where account = ? and server = ? and epoch = ? and state is null", [account, server, epoch])
       )
 
-    owner != [] and seal(call, account, Base.decode64!(vault(call).value(call, item(account), "key")), gen, times, data)
+    owner != [] and seal(call, account, Base.decode64!(vault(call).value(call, item(account), "key")), epoch, times, data)
   end
 
   # The session encrypted, written where what's kept isn't as new (`WhatsApp.Link.Rules.stays?/2`): false where a later
   # start of it kept one, so this one isn't its link now.
-  defp seal(call, account, key, gen, times, data) do
+  defp seal(call, account, key, epoch, times, data) do
     iv = :crypto.strong_rand_bytes(12)
     {sealed, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, Base.decode64!(data), account, true)
-    blob = WhatsApp.Link.Rules.blob(gen, times, iv <> tag <> sealed)
+    blob = WhatsApp.Link.Rules.blob(epoch, times, iv <> tag <> sealed)
     kept = OneCore.Artifact.update(call.own, "sessions/#{account}", &if(&1 && WhatsApp.Link.Rules.stays?(&1, blob), do: &1, else: blob))
-    elem(WhatsApp.Link.Rules.kept(kept), 0) == gen
+    elem(WhatsApp.Link.Rules.kept(kept), 0) == epoch
   end
 
   @doc false
@@ -725,18 +727,18 @@ defmodule WhatsApp do
   end
 
   @doc false
-  # A link unlinked from the phone, or by WhatsApp, whose session is then no use, while it's `server`'s at `gen`. An
+  # A link unlinked from the phone, or by WhatsApp, whose session is then no use, while it's `server`'s at `epoch`. An
   # account unlinked gets no messages until its person links it again, so its item says so in the Vault, with Sign In,
   # and they're notified: what it kept stays, to carry on from.
-  def ended(call, account, server, gen) do
+  def ended(call, account, server, epoch) do
     ended =
       transaction(
         call,
-        &query(&1, "update links set state = 'unlinked', at = ? where account = ? and server = ? and gen = ? and state is null returning account", [
+        &query(&1, "update links set state = 'unlinked', at = ? where account = ? and server = ? and epoch = ? and state is null returning account", [
           now(),
           account,
           server,
-          gen
+          epoch
         ])
       )
 

@@ -1,7 +1,7 @@
-# What Messenger's browsers rely on from outside their own code, each with the doc that promises it, beside the
-# database's (the One App's `apps/database/server/checks/promises.exs`) and the bucket's (its
-# `core/server/checks/promises.exs`). `owner.exs` keeps to these and nothing more; anything not here is the outside
-# world's free move, and the code has to be right without it.
+# What Messenger's browsers rely on from outside their own code, each with the doc that states it, beside the
+# database's (the One App's `apps/database/server/checks/assumptions.exs`) and the bucket's (its
+# `core/server/checks/assumptions.exs`). `owner.exs` keeps to these and nothing more; anything not here is the
+# environment's nondeterministic choice, and the code has to be right without it.
 [
   %{
     id: "database-transaction",
@@ -12,7 +12,7 @@
   %{
     id: "conditional-writes",
     says: "A write on the condition that the blob is as it was read lands only if it still is (ETags, as R2 and S3 do).",
-    doc: "https://developers.cloudflare.com/r2/api/s3/api/, the One App's core/server/checks/promises.exs",
+    doc: "https://developers.cloudflare.com/r2/api/s3/api/, the One App's core/server/checks/assumptions.exs",
     rules_out: "a session written over one kept meanwhile by a later opening (`OneCore.Artifact.update/3`)"
   },
   %{
@@ -32,6 +32,7 @@
     doc: "https://playwright.dev/docs/api/class-browser#browser-new-context, https://playwright.dev/docs/api/class-browsercontext#browser-context-storage-state",
     rules_out: "two accounts' browsers mixing"
   }
-  # Not promised, so the world's free move: what Messenger does with one sign-in's cookies used from two browsers at
-  # once (a machine that didn't answer, still open, beside the one that took over), and how long its cookies last.
+  # Not assumed, so the environment's nondeterministic choice: what Messenger does with one sign-in's cookies used from
+  # two browsers at once (a machine that didn't answer, still open, beside the one that took over), and how long its
+  # cookies last.
 ]

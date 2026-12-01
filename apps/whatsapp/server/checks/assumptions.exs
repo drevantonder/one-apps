@@ -1,7 +1,7 @@
-# What WhatsApp's links rely on from outside their own code, each with the doc that promises it, beside the
-# database's (the One App's `apps/database/server/checks/promises.exs`) and the bucket's (its
-# `core/server/checks/promises.exs`). `owner.exs` keeps to these and nothing more; anything not here is the outside
-# world's free move, and the code has to be right without it.
+# What WhatsApp's links rely on from outside their own code, each with the doc that states it, beside the
+# database's (the One App's `apps/database/server/checks/assumptions.exs`) and the bucket's (its
+# `core/server/checks/assumptions.exs`). `owner.exs` keeps to these and nothing more; anything not here is the
+# environment's nondeterministic choice, and the code has to be right without it.
 [
   %{
     id: "database-transaction",
@@ -14,8 +14,8 @@
   %{
     id: "conditional-writes",
     says: "A write on the condition that the blob is as it was read lands only if it still is (ETags, as R2 and S3 do).",
-    doc: "https://developers.cloudflare.com/r2/api/s3/api/, the One App's core/server/checks/promises.exs",
-    rules_out: "a session written over one kept meanwhile, whose `gen` and times are newer (`OneCore.Artifact.update/3`)"
+    doc: "https://developers.cloudflare.com/r2/api/s3/api/, the One App's core/server/checks/assumptions.exs",
+    rules_out: "a session written over one kept meanwhile, whose `epoch` and times are newer (`OneCore.Artifact.update/3`)"
   },
   %{
     id: "service-calls",
@@ -42,7 +42,7 @@
     doc: "https://pkg.go.dev/go.mau.fi/whatsmeow/types/events#LoggedOut",
     rules_out: "a link unlinked that keeps running"
   }
-  # Not promised, so the world's free move: that whatsmeow carries on rightly from a session older than the last one
-  # it held (one kept up to five minutes before its machine went down), and how WhatsApp's servers queue messages
-  # for a linked device while it isn't connected. WhatsApp's multi-device protocol isn't published.
+  # Not assumed, so the environment's nondeterministic choice: that whatsmeow carries on rightly from a session older
+  # than the last one it held (one kept up to five minutes before its machine went down), and how WhatsApp's servers
+  # queue messages for a linked device while it isn't connected. WhatsApp's multi-device protocol isn't published.
 ]

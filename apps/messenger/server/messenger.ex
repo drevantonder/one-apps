@@ -10,11 +10,11 @@ defmodule Messenger do
   there are, and why one needs signing in again, are rows of this app's database.
 
   An account's browser is open on one machine at a time, the one its row names (`server`): its commands go there, and
-  only where that machine doesn't answer does another open it, which makes it that one's. Its `gen` goes up each time
-  a machine opens it (`claim/3`), and its session is kept only while the row still names that machine at that `gen`,
-  so a browser that was taken over, or an account signed out, keeps nothing; the blob says which `gen` kept it
-  (`Messenger.Browser.Rules.stays?/2`), so a late one never replaces a newer. A signed-out account's row stays, as
-  `signed_out`, so its `gen` never goes back.
+  only where that machine doesn't answer does another open it, which makes it that one's. Its `epoch`, a fencing
+  token, goes up each time a machine opens it (`claim/3`), and its session is kept only while the row still names that
+  machine at that `epoch`, so a browser that was taken over, or an account signed out, keeps nothing; the blob says
+  which `epoch` kept it (`Messenger.Browser.Rules.stays?/2`), so one from a stale owner never replaces a newer. A
+  signed-out account's row stays, as `signed_out`, so its `epoch` never goes back.
   """
   @behaviour OneCore.App
   alias Messenger.Browser
@@ -23,7 +23,8 @@ defmodule Messenger do
     "create table accounts (name text primary key, why text, at integer not null)",
     "alter table accounts add column server text",
     "alter table accounts add column gen integer not null default 0",
-    "alter table accounts add column signed_out integer not null default 0"
+    "alter table accounts add column signed_out integer not null default 0",
+    "alter table accounts rename column gen to epoch"
   ]
 
   @account %{
@@ -334,7 +335,7 @@ defmodule Messenger do
   def call("sign_out", %{"account" => want}, call) do
     account = transaction(call, &account!(&1, want))
 
-    # Signed out first, so no machine opens it again and nothing late from a browser keeps anything, then each browser
+    # Signed out first, so no machine opens it again and no stale owner keeps anything, then each browser
     # open is closed and what was kept for it deleted.
     transaction(call, &query(&1, "update accounts set signed_out = 1, server = null where name = ?", [account]))
 
@@ -365,10 +366,10 @@ defmodule Messenger do
     {account, owner} =
       transaction(call, fn db ->
         account = account!(db, inputs["account"])
-        {account, hd(query(db, "select server, gen from accounts where name = ?", [account]))}
+        {account, hd(query(db, "select server, epoch from accounts where name = ?", [account]))}
       end)
 
-    case run(call, [owner["server"] | running!(call) -- [owner["server"]]], [call.subject, account, command, owner["gen"]]) do
+    case run(call, [owner["server"] | running!(call) -- [owner["server"]]], [call.subject, account, command, owner["epoch"]]) do
       %{"ok" => response} ->
         back = transaction(call, &query(&1, "update accounts set why = null where name = ? and why is not null returning name", [account]))
         if back != [], do: OneCore.Call.app(call, "vault").state(call, item(account), :ready)
@@ -420,18 +421,18 @@ defmodule Messenger do
   def changed(call), do: OneCore.Call.changed(call)
 
   @doc false
-  # Opens `account`'s browser on `server`, which makes it that machine's: its `gen` goes up, and it's given with the
+  # Opens `account`'s browser on `server`, which makes it that machine's: its `epoch` goes up, and it's given with the
   # session to open from, nil where there's none. For `Messenger.Browser`.
   def claim(call, account, server) do
     claimed =
       transaction(
         call,
-        &query(&1, "update accounts set server = ?, gen = gen + 1 where name = ? and signed_out = 0 returning gen", [server, account])
+        &query(&1, "update accounts set server = ?, epoch = epoch + 1 where name = ? and signed_out = 0 returning epoch", [server, account])
       )
 
     case claimed do
       [] -> raise "Messenger isn't signed in as #{account}: messenger_sign_in signs it in"
-      [%{"gen" => gen}] -> %{gen: gen, session: session(call, account)}
+      [%{"epoch" => epoch}] -> %{epoch: epoch, session: session(call, account)}
     end
   end
 
@@ -441,7 +442,7 @@ defmodule Messenger do
 
     case OneCore.Artifact.read(call.own, "sessions/#{account}") do
       {:ok, blob, _tag} ->
-        {_gen, <<iv::binary-12, tag::binary-16, sealed::binary>>} = Browser.Rules.kept(blob)
+        {_epoch, <<iv::binary-12, tag::binary-16, sealed::binary>>} = Browser.Rules.kept(blob)
         :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, sealed, account, tag, false)
         |> then(&if(&1 == :error, do: nil, else: &1))
 
@@ -452,21 +453,21 @@ defmodule Messenger do
 
   @doc false
   # Keeps an account's session, encrypted under its key in the Vault, while its browser on `server` is still the one
-  # opened at `gen`: false where it isn't, or a later opening kept one, and the session kept is left as it is where it's
+  # opened at `epoch`: false where it isn't, or a later opening kept one, and the session kept is left as it is where it's
   # newer. Signing in makes the account `server`'s, with a new key, and is kept whatever was. For `Messenger.Browser`.
   def store_session(call, account, server, nil, data) do
     vault = OneCore.Call.app(call, "vault")
-    gen = transaction(call, &((query(&1, "select gen from accounts where name = ?", [account]) |> Enum.map(fn a -> a["gen"] end) |> Enum.max(fn -> 0 end)) + 1))
+    epoch = transaction(call, &((query(&1, "select epoch from accounts where name = ?", [account]) |> Enum.map(fn a -> a["epoch"] end) |> Enum.max(fn -> 0 end)) + 1))
     key = :crypto.strong_rand_bytes(32)
     vault.keep(call, item(account), %{"key" => Base.encode64(key)})
-    seal(call, account, key, gen, data)
+    seal(call, account, key, epoch, data)
 
     signed_in =
       transaction(call, fn db ->
         query(
           db,
-          "insert into accounts (name, at, server, gen) values (?, ?, ?, ?) on conflict (name) do update set why = null, signed_out = 0, at = excluded.at, server = excluded.server, gen = excluded.gen where accounts.gen = excluded.gen - 1 returning gen",
-          [account, System.os_time(:second), server, gen]
+          "insert into accounts (name, at, server, epoch) values (?, ?, ?, ?) on conflict (name) do update set why = null, signed_out = 0, at = excluded.at, server = excluded.server, epoch = excluded.epoch where accounts.epoch = excluded.epoch - 1 returning epoch",
+          [account, System.os_time(:second), server, epoch]
         )
       end)
 
@@ -475,24 +476,24 @@ defmodule Messenger do
     true
   end
 
-  def store_session(call, account, server, gen, data) do
+  def store_session(call, account, server, epoch, data) do
     owner =
       transaction(
         call,
-        &query(&1, "select 1 from accounts where name = ? and server = ? and gen = ? and signed_out = 0", [account, server, gen])
+        &query(&1, "select 1 from accounts where name = ? and server = ? and epoch = ? and signed_out = 0", [account, server, epoch])
       )
 
-    owner != [] and seal(call, account, Base.decode64!(OneCore.Call.app(call, "vault").value(call, item(account), "key")), gen, data)
+    owner != [] and seal(call, account, Base.decode64!(OneCore.Call.app(call, "vault").value(call, item(account), "key")), epoch, data)
   end
 
   # The session encrypted, written where what's kept isn't as new (`Messenger.Browser.Rules.stays?/2`): false where a
   # later opening of it kept one, so this one isn't its browser now.
-  defp seal(call, account, key, gen, data) do
+  defp seal(call, account, key, epoch, data) do
     iv = :crypto.strong_rand_bytes(12)
     {sealed, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, data, account, true)
-    blob = Browser.Rules.blob(gen, iv <> tag <> sealed)
+    blob = Browser.Rules.blob(epoch, iv <> tag <> sealed)
     kept = OneCore.Artifact.update(call.own, "sessions/#{account}", &if(&1 && Browser.Rules.stays?(&1, blob), do: &1, else: blob))
-    elem(Browser.Rules.kept(kept), 0) == gen
+    elem(Browser.Rules.kept(kept), 0) == epoch
   end
 
   defp account!(db, want) do

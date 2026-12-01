@@ -9,8 +9,8 @@ defmodule WhatsApp.Link do
   Which machine holds each link is the app's. As this starts, every minute, and a few seconds after a link here
   stopped by itself, it asks the app which links are this server's (`WhatsApp.here/2`) and makes what runs here
   match (`WhatsApp.Link.Rules.reconcile/2`): each starts only once the app says it's still this server's, at a new
-  `gen` (`WhatsApp.claim/3`), and one that isn't stops. `start/3` and `stop/2` move one. What a link keeps says its
-  `gen`, and one the app no longer keeps it for stops.
+  `epoch` (`WhatsApp.claim/3`), and one that isn't stops. `start/3` and `stop/2` move one. What a link keeps says its
+  `epoch`, and one the app no longer keeps it for stops.
 
   Linking a phone is in one state at a time, which changes only as `WhatsApp.Link.Rules.pairing/2` says: `starting`
   (its program asking WhatsApp for codes), `pairing` (a QR code, and a code to type, shown), then `linked`, once its
@@ -83,8 +83,14 @@ defmodule WhatsApp.Link do
   # kept, as it first looks.
   @impl GenServer
   def code_change(_old, state, _extra) do
-    if Map.has_key?(state, :look), do: {:ok, state}, else: {:error, "started by a version that didn't look which links are its"}
+    if Map.has_key?(state, :look),
+      do: {:ok, %{state | ports: Map.new(state.ports, fn {port, link} -> {port, epoch(link)} end)}},
+      else: {:error, "started by a version that didn't look which links are its"}
   end
+
+  # A link a version before kept called its epoch `gen`: it's moved to the name this version reads.
+  defp epoch(%{gen: epoch} = link), do: link |> Map.delete(:gen) |> Map.put(:epoch, epoch)
+  defp epoch(link), do: link
 
   @impl GenServer
   def handle_continue(:build, state) do
@@ -137,7 +143,7 @@ defmodule WhatsApp.Link do
       pairing ->
         {:noreply, pair(state, "fail", %{why: "WhatsApp's link stopped before the phone linked.\n\n#{why}"})}
 
-      link.gen ->
+      link.epoch ->
         Logger.warning("WhatsApp: +#{link.account}'s link stopped (#{why}) It starts again in #{div(@restart, 1000)} s.")
         {:noreply, restart(state, link, why)}
 
@@ -216,13 +222,13 @@ defmodule WhatsApp.Link do
     end)
   end
 
-  # Starts `account`'s link here if the app says it's this server's, at the `gen` it gives.
+  # Starts `account`'s link here if the app says it's this server's, at the `epoch` it gives.
   defp claim(state, who, account) do
     restarting = Map.delete(state.restarting, account)
 
     case OneCore.Service.app(self(), who, :claim, [account, OneCore.Service.server()]) do
       nil -> %{state | restarting: restarting}
-      %{"gen" => gen, "session" => session} -> open(%{state | restarting: restarting}, who, account, gen, session)
+      %{"epoch" => epoch, "session" => session} -> open(%{state | restarting: restarting}, who, account, epoch, session)
     end
   rescue
     error ->
@@ -238,10 +244,10 @@ defmodule WhatsApp.Link do
   end
 
   # Starts a link's program, with the session to carry on from: a new link's is empty, and linking a phone starts.
-  defp open(state, who, account, gen, session) do
+  defp open(state, who, account, epoch, session) do
     port = Port.open({:spawn_executable, state.program}, [:binary, :exit_status, line: 1_048_576])
     Port.command(port, JSON.encode!(%{session: session || ""}) <> "\n")
-    link = %{who: who, account: account, gen: gen, times: 0, buffer: "", waiting: %{}, state: "connecting"}
+    link = %{who: who, account: account, epoch: epoch, times: 0, buffer: "", waiting: %{}, state: "connecting"}
     state = put_in(state.ports[port], link)
 
     if account do
@@ -354,7 +360,7 @@ defmodule WhatsApp.Link do
       # The phone, or WhatsApp, unlinked it: it stops here, and the app keeps that, for the person to see.
       :ended ->
         Logger.warning("WhatsApp: +#{link.account} was unlinked")
-        if link.gen, do: OneCore.Service.app(self(), link.who, :ended, [link.account, OneCore.Service.server(), link.gen])
+        if link.epoch, do: OneCore.Service.app(self(), link.who, :ended, [link.account, OneCore.Service.server(), link.epoch])
         close(state, port)
 
       # Another copy of it connected: it keeps its session and stops, and starts again here if it's still this one's.
@@ -376,7 +382,7 @@ defmodule WhatsApp.Link do
     pair(state, "codes", %{qr: codes["png"] || pairing.qr, text: codes["text"] || pairing.text, code: codes["code"] || pairing.code})
   end
 
-  # Keeps the session its program sent out, at its `gen`. A link just linked gets its `gen` here, and linking the
+  # Keeps the session its program sent out, at its `epoch`. A link just linked gets its `epoch` here, and linking the
   # phone is over; one the app no longer keeps it for, as it isn't this server's now, stops.
   defp keep(state, port, data) do
     link = state.ports[port]
@@ -386,10 +392,10 @@ defmodule WhatsApp.Link do
       link.account == nil ->
         state
 
-      link.gen == nil ->
+      link.epoch == nil ->
         try do
-          gen = OneCore.Service.app(self(), link.who, :store_session, [link.account, server, nil, 1, data])
-          state = put_in(state.ports[port], %{link | gen: gen, times: 1})
+          epoch = OneCore.Service.app(self(), link.who, :store_session, [link.account, server, nil, 1, data])
+          state = put_in(state.ports[port], %{link | epoch: epoch, times: 1})
           state = put_in(state.accounts[link.account], port)
           pair(state, "paired", %{account: link.account, port: nil, qr: nil, code: nil})
         rescue
@@ -404,7 +410,7 @@ defmodule WhatsApp.Link do
         state = put_in(state.ports[port].times, times)
 
         try do
-          if OneCore.Service.app(self(), link.who, :store_session, [link.account, server, link.gen, times, data]) do
+          if OneCore.Service.app(self(), link.who, :store_session, [link.account, server, link.epoch, times, data]) do
             state
           else
             Logger.warning("WhatsApp: +#{link.account}'s link stops here, as it isn't this server's now")
