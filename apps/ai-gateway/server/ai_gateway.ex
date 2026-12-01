@@ -269,9 +269,25 @@ defmodule AiGateway do
   # whose items by a name of theirs they don't see.
   defp hosted(call) do
     Enum.uniq([call.subject, "network"])
-    |> Enum.flat_map(fn owner -> for name <- items(owner(call, owner)), do: {owner, name} end)
+    |> Enum.flat_map(fn owner -> for name <- items(call, owner), do: {owner, name} end)
     |> Enum.uniq_by(fn {_owner, name} -> String.downcase(name) end)
   end
+
+  # The Vault items `owner` switched on for this app. The network's Vault opens only on a server that acts for the
+  # network, which its keys are handed to, so a call on another, a person's own, is run by one of the network's
+  # instead, still as theirs. That's only where the network switched an item on for this app, which reaching its
+  # Vault as an editor says (`vault`'s skill), so one with no keys there runs where it is.
+  defp items(call, "network" = owner) do
+    network = owner(call, owner)
+
+    cond do
+      not Call.reaches?(network, "network/made/vault/items", "editor") -> []
+      call.subject == owner or OneCore.Servers.here?(owner) -> items(network)
+      true -> Call.forward(call, owner)
+    end
+  end
+
+  defp items(call, owner), do: items(owner(call, owner))
 
   # The call as it reaches `owner`'s Vault. The network's is reached as the network, as one of its scheduled jobs
   # would: a key its owners switched on for AI Gateway serves everyone in it, as the network's OAuth clients do in
