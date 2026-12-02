@@ -71,6 +71,40 @@ defmodule AiGateway do
         }
       },
       %{
+        name: "decisions",
+        description:
+          "Evaluates an input against named yes/no (`noul`), multiple-choice (`choice`), or rubric (`score`) questions using a decision model (Gemini Decision 1, Typesafe Jev, Cloudflare Clef), returning typed answers with probabilities.",
+        inputs: %{
+          type: "object",
+          properties: %{
+            model: %{
+              type: "string",
+              description:
+                "<provider>/<model>, such as google/gemini-decision-1, typesafe/jev-latest, or workers-ai/@cf/cloudflare/clef-flash"
+            },
+            input: %{
+              description: "What to evaluate: plain text, a JSON object, or an array of multimodal parts"
+            },
+            questions: %{
+              type: "object",
+              description:
+                "Named questions to evaluate in parallel, each {type: \"noul\" | \"choice\" | \"score\", instructions, criteria?, levels?}"
+            }
+          },
+          required: ["model", "input", "questions"]
+        },
+        outputs: %{
+          type: "object",
+          description: "Typed decision answers keyed by question name, plus token usage where reported",
+          properties: %{
+            model: %{type: "string"},
+            answers: %{type: "object"},
+            usage: %{type: "object"}
+          },
+          required: ["answers"]
+        }
+      },
+      %{
         name: "providers",
         read_only: true,
         description:
@@ -174,6 +208,41 @@ defmodule AiGateway do
     response
   end
 
+  def call("decisions", %{"model" => id} = request, call) do
+    {provider, model} = model!(id)
+    began = System.monotonic_time(:microsecond)
+    {status, answered} = decision(call, provider, model, request)
+    took = (System.monotonic_time(:microsecond) - began) / 1000
+
+    response =
+      with true <- status in 200..299, {:ok, decoded} <- JSON.decode(answered) do
+        case decoded do
+          %{"answers" => %{} = _} = resp -> resp
+          %{"result" => %{"answers" => %{} = _} = resp} -> resp
+          _ -> nil
+        end
+      else
+        _ -> nil
+      end
+
+    why = if response == nil, do: problem(provider, status, answered)
+    attributes = %{"gen_ai.operation.name" => "decisions", "gen_ai.provider.name" => provider, "gen_ai.request.model" => id}
+    record(call, [%{"name" => "decisions #{id}", "kind" => "client", "attributes" => attributes, "took" => took, "error" => why}])
+
+    if response == nil,
+      do:
+        raise(OneCore.Status.Error,
+          code: code(status),
+          reason: "PROVIDER_ERROR",
+          domain: "ai-gateway",
+          metadata: %{"provider" => provider, "status" => to_string(status)},
+          message: why
+        )
+
+    used(call, attributes, response["usage"])
+    response
+  end
+
   def call("providers", _inputs, call), do: %{data: providers(call)}
 
   def call("models", _inputs, call),
@@ -194,6 +263,16 @@ defmodule AiGateway do
       ai.chat_completions(call, %{"model" => "google/gemini-flash-latest", "messages" => [%{"role" => "user", "content" => "Hello"}]})
   """
   def chat_completions(%Call{} = call, request), do: Call.tool(call, "ai-gateway", "chat_completions", request)
+
+  @doc """
+  Evaluates structured yes/no, multiple-choice, or rubric questions with a decision model (Gemini Decision 1,
+  Typesafe Jev, or Cloudflare Workers AI Clef): `request` has `"model"` (`<provider>/<model>`), `"input"`, and
+  `"questions"`, and returns `%{"answers" => ..., "usage" => ...}`.
+
+      ai = OneCore.Call.app(call, "ai-gateway")
+      ai.decisions(call, %{"model" => "typesafe/jev-latest", "input" => text, "questions" => questions})
+  """
+  def decisions(%Call{} = call, request), do: Call.tool(call, "ai-gateway", "decisions", request)
 
   # A model's id, as Agentgateway, Cloudflare's AI Gateway, OpenCode and LiteLLM write it: its provider, then the
   # provider's own name for it, which may have / in it too (OpenRouter's anthropic/claude-sonnet-4.5).
@@ -234,6 +313,51 @@ defmodule AiGateway do
     }
 
     %{"status" => status, "body" => answered} = Call.tool(on, "vault", "fetch", request)
+    {status, answered}
+  end
+
+  # Sends a decision request to the provider: translates the tiny endpoint/field differences between Google's
+  # Gemini Decisions API (`input` at `/decisions`, `x-goog-api-key`), Cloudflare Workers AI (`state` at
+  # `/run/<model>`), and Typesafe System One (`state` at `/systemone`).
+  defp decision(call, provider, model, request) do
+    {owner, item} = provider!(call, provider)
+    on = owner(call, owner)
+    url = endpoint(Call.app(on, "vault").value(on, item, "url"))
+
+    {target, headers, body} =
+      cond do
+        String.contains?(url, "generativelanguage.googleapis.com") ->
+          {
+            String.replace_suffix(url, "/openai", "") <> "/decisions",
+            %{"x-goog-api-key" => "{{api_key}}", "content-type" => "application/json"},
+            Map.put(request, "model", model)
+          }
+
+        String.ends_with?(url, "/ai/v1") ->
+          {
+            String.replace_suffix(url, "/v1", "") <> "/run/" <> model,
+            %{"authorization" => "Bearer {{api_key}}", "content-type" => "application/json"},
+            request |> Map.delete("model") |> Map.delete("input") |> Map.put("state", request["input"])
+          }
+
+        true ->
+          {
+            url <> "/systemone",
+            %{"authorization" => "Bearer {{api_key}}", "content-type" => "application/json"},
+            request |> Map.delete("input") |> Map.put("model", model) |> Map.put("state", request["input"])
+          }
+      end
+
+    fetch = %{
+      "item" => item,
+      "url" => target,
+      "method" => "post",
+      "headers" => headers,
+      "body" => JSON.encode!(body),
+      "timeout" => @fetch_timeout
+    }
+
+    %{"status" => status, "body" => answered} = Call.tool(on, "vault", "fetch", fetch)
     {status, answered}
   end
 
@@ -370,7 +494,10 @@ defmodule AiGateway do
   # does. They're what AI Gateway spent, in GreptimeDB.
   defp used(call, model, %{} = usage) do
     tokens =
-      for {type, tokens} <- [{"input", usage["prompt_tokens"]}, {"output", usage["completion_tokens"]}],
+      for {type, tokens} <- [
+            {"input", usage["prompt_tokens"] || usage["input_tokens"]},
+            {"output", usage["completion_tokens"] || usage["output_tokens"]}
+          ],
           is_integer(tokens),
           do: %{
             "name" => "gen_ai.client.token.usage",
@@ -430,7 +557,7 @@ defmodule AiGateway do
 
       case Call.tool(call, "vault", "fetch", %{"item" => item, "url" => at, "headers" => headers}) do
         %{"status" => status, "body" => body} when status in 200..299 ->
-          said = with {:ok, %{} = response} <- JSON.decode(body), do: response["data"] || response["result"] || [], else: (_ -> [])
+          said = with {:ok, %{} = response} <- JSON.decode(body), do: response["data"] || response["result"] || response["models"] || [], else: (_ -> [])
           models = for model <- said, is_map(model), model = listed(model), model != nil, do: model(item, model)
           Map.merge(provider, %{url: url, up: true, models: Enum.sort_by(models, & &1["id"])})
 
@@ -472,6 +599,7 @@ defmodule AiGateway do
     end
   end
 
+  def listed(%{"name" => name}) when is_binary(name), do: %{"name" => name, "vision" => nil, "structured" => nil}
   def listed(_model), do: nil
 
   defp endpoint(url), do: String.trim_trailing(String.trim(url), "/")

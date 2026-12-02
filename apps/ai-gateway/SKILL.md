@@ -17,6 +17,7 @@ every provider, with the provider's key in the Vault. Whoever calls it names the
   is a part, `{type: "image_url", image_url: {url: "data:image/jpeg;base64,..."}}`. For an answer that keeps to a
   JSON Schema, `response_format: {type: "json_schema", json_schema: {name: "answer", schema: {...}}}`, and read the
   content as JSON. It answers once: no `stream`.
+- `decisions` evaluates an `input` (text, JSON object, or multimodal parts) against named `questions` (`noul` yes/no, `choice` multiple-choice, or `score` rubric) using a decision model (`google/gemini-decision-1`, `typesafe/jev-latest`, `workers-ai/@cf/cloudflare/clef-flash`), returning typed `answers` with calibrated probabilities and `usage`.
 - `model` is `<provider>/<model>`, as OpenCode and LiteLLM write it: `google/gemini-flash-latest`,
   `anthropic/claude-sonnet-4-5`, `openrouter/anthropic/claude-sonnet-4.5`, `local/gemma4:12b`. What follows the
   first `/` is the provider's own name for it.
@@ -48,6 +49,7 @@ A provider is one of two kinds:
 | `openrouter` | `https://openrouter.ai/api/v1` | `openrouter.ai` |
 | `cloudflare` (AI Gateway) | `https://gateway.ai.cloudflare.com/v1/<account id>/<gateway>/compat` | `gateway.ai.cloudflare.com` |
 | `workers-ai` | `https://api.cloudflare.com/client/v4/accounts/<account id>/ai/v1` | `api.cloudflare.com` |
+| `typesafe` (Jev) | `https://api.typesafe.ai/v1` | `api.typesafe.ai` |
 
 Hosted models cost money per use: use one the person named, or one their app already uses, and say which.
 
@@ -58,8 +60,10 @@ An app asks a model by requiring this app, and names the model it was written fo
     ai = OneCore.Call.app(call, "ai-gateway")
     %{"choices" => [%{"message" => %{"content" => content}} | _]} =
       ai.chat_completions(call, %{"model" => "google/gemini-flash-latest", "messages" => messages, "response_format" => format})
+    %{"answers" => answers} =
+      ai.decisions(call, %{"model" => "typesafe/jev-latest", "input" => text, "questions" => questions})
 
-- `chat_completions(call, request)` takes the tool's inputs by string keys and gives its answer, or raises. A
+- `chat_completions(call, request)` and `decisions(call, request)` take the tool's inputs by string keys and give their answer, or raise. A
   provider may have no key yet, or be down, so whatever uses it keeps working without an answer.
 - What a model says is its guess. Show it as one, and let the person change it.
 - Each completion is a span in GreptimeDB (`chat <model>`), and its tokens and cost, where the provider says,
