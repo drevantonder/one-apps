@@ -62,7 +62,12 @@ defmodule AiGateway do
                 ~s(OpenAI's: {"type": "json_schema", "json_schema": {"name": "answer", "schema": {...}}} for an answer that keeps to a JSON Schema)
             },
             max_tokens: %{type: "integer", description: "The most the answer may be, in tokens"},
-            temperature: %{type: "number", description: "0 for the same answer each time, higher for more varied ones"}
+            temperature: %{type: "number", description: "0 for the same answer each time, higher for more varied ones"},
+            service_tier: %{
+              type: "string",
+              description:
+                "OpenAI's: the tier the provider runs it on, as it names them. Gemini's \"flex\" is half price, for what nobody waits on: it may take minutes, and fails with UNAVAILABLE where it's busy"
+            }
           },
           required: ["model", "messages"]
         },
@@ -218,7 +223,13 @@ defmodule AiGateway do
            else: (_ -> nil)
 
     why = if response == nil, do: problem(provider, status, answered)
-    attributes = %{"gen_ai.operation.name" => "chat", "gen_ai.provider.name" => provider, "gen_ai.request.model" => id}
+    # The tier asked for (`openai.request.service_tier`, OpenTelemetry's), as Gemini's OpenAI-compatible API doesn't say it ran on it.
+    attributes =
+      Map.reject(
+        %{"gen_ai.operation.name" => "chat", "gen_ai.provider.name" => provider, "gen_ai.request.model" => id, "openai.request.service_tier" => request["service_tier"]},
+        &(elem(&1, 1) == nil)
+      )
+
     record(call, [%{"name" => "chat #{id}", "kind" => "client", "attributes" => attributes, "took" => took, "error" => why}])
 
     if response == nil,
