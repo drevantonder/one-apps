@@ -10,7 +10,7 @@ defmodule AiGateway do
   which serves everyone. The Vault fills the key into the request, so it's never read here.
   """
   @behaviour OneCore.App
-  alias AiGateway.Local
+  alias AiGateway.{Local, Neurons, Usage}
   alias OneCore.{Call, Service}
 
   # How long a hosted model may take to answer, in seconds, which is as long as the Vault waits for a site.
@@ -20,7 +20,15 @@ defmodule AiGateway do
   def icon, do: "icon.svg"
 
   @impl true
-  def requires, do: %{"core" => ">= 0.37.329", "vault" => "to keep your AI keys"}
+  def requires do
+    %{
+      "core" => ">= 0.37.329",
+      "vault" => "to keep your AI keys",
+      "database" => "to count each day's Cloudflare AI use",
+      "notifications" => "to tell the owners when a day's use passes Cloudflare's free allowance",
+      "permissions" => "to know who the owners are"
+    }
+  end
 
   # What a person can see of it is on its page in Settings: the providers they can use, whose key each is, and the
   # models each has.
@@ -148,6 +156,24 @@ defmodule AiGateway do
         }
       },
       %{
+        name: "neurons",
+        read_only: true,
+        description:
+          "How many Cloudflare Workers AI neurons were used today (UTC), in total and by app, against the 10,000 a day Cloudflare gives free, and whether the owners were told it passed",
+        inputs: %{type: "object", properties: %{}},
+        outputs: %{
+          type: "object",
+          properties: %{
+            day: %{type: "string", description: "The UTC day, YYYY-MM-DD"},
+            total: %{type: "number", description: "Neurons used today, across every app"},
+            free: %{type: "integer", description: "The neurons Cloudflare gives free each day"},
+            apps: %{type: "object", description: "Neurons used today by each app, or by no app where a person or an agent called"},
+            alerted: %{type: "boolean", description: "Whether the owners were told today's use passed the free allowance"}
+          },
+          required: ["day", "total", "free", "apps", "alerted"]
+        }
+      },
+      %{
         name: "models",
         read_only: true,
         description: "Every model you can use, as OpenAI's /models lists them, by its id for chat_completions: <provider>/<model>",
@@ -206,6 +232,7 @@ defmodule AiGateway do
         )
 
     used(call, attributes, response["usage"])
+    meter(call, model, response["usage"])
     response
   end
 
@@ -241,8 +268,11 @@ defmodule AiGateway do
         )
 
     used(call, attributes, response["usage"])
+    meter(call, model, response["usage"])
     response
   end
+
+  def call("neurons", _inputs, call), do: Usage.today(call)
 
   def call("providers", _inputs, call), do: %{data: providers(call)}
 
@@ -550,6 +580,12 @@ defmodule AiGateway do
         Call.tool(call, "greptimedb", "record", %{
           "records" => Enum.map(records, &Map.reject(&1, fn {_, v} -> v == nil end))
         })
+  end
+
+  # Counts the Workers AI neurons a response used, across every app (`AiGateway.Usage`).
+  defp meter(call, model, usage) do
+    neurons = Neurons.used(model, usage)
+    if neurons > 0, do: Usage.count(call, Neurons.app(call.caller), neurons, Neurons.free())
   end
 
   # What a model said it used: its tokens in and out, and what it cost where the endpoint says, as OpenRouter's

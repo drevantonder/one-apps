@@ -70,5 +70,10 @@ An app asks a model by requiring this app, and names the model it was written fo
 - `chat_completions(call, request)` and `decisions(call, request)` take the tool's inputs by string keys and give their answer, or raise. A
   provider may have no key yet, or be down, so whatever uses it keeps working without an answer.
 - What a model says is its guess. Show it as one, and let the person change it.
+- Cloudflare gives 10,000 Workers AI neurons a day free (the UTC day, per account) and charges past that. Nothing is
+  refused or slowed. AI Gateway counts each day's neurons across every app (`neurons` says how many, by app), from what
+  Cloudflare's response says it used, or else from a decision model's input tokens at the rate Cloudflare publishes
+  for it, and the first time a day's total passes 10,000 it notifies the network's owners, once a day, saying which app
+  used the most.
 - Each completion is a span in GreptimeDB (`chat <model>`), and its tokens and cost, where the provider says,
   are AI Gateway's spending there (`gen_ai.client.token.usage`, `gen_ai.client.cost`).
