@@ -18,6 +18,10 @@ every provider, with the provider's key in the Vault. Whoever calls it names the
   JSON Schema, `response_format: {type: "json_schema", json_schema: {name: "answer", schema: {...}}}`, and read the
   content as JSON. It answers once: no `stream`.
 - `decisions` evaluates an `input` (text, JSON object, or multimodal parts) against named `questions` (`noul` yes/no, `choice` multiple-choice, or `score` rubric) using a decision model (`google/gemini-decision-1`, `typesafe/jev-latest`, `workers-ai/@cf/cloudflare/clef-flash`), returning typed `answers` with calibrated probabilities and `usage`.
+  A photo is a part of `input`, `{type: "image", data: <base64>, mime_type: "image/jpeg"}` or OpenAI's `{type: "image_url",
+  image_url: {url: "data:image/jpeg;base64,..."}}`, beside `{type: "text", text}` parts, and goes to each provider in
+  its own field. Clef takes up to 4 images, and each costs up to about 1,000 input tokens (an image is cut into 32 px
+  squares), within a context of 24,576, so send a photo at 1 megapixel or less.
 - `model` is `<provider>/<model>`, as OpenCode and LiteLLM write it: `google/gemini-flash-latest`,
   `anthropic/claude-sonnet-4-5`, `openrouter/anthropic/claude-sonnet-4.5`, `local/gemma4:12b`. What follows the
   first `/` is the provider's own name for it.

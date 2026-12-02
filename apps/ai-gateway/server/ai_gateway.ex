@@ -83,7 +83,8 @@ defmodule AiGateway do
                 "<provider>/<model>, such as google/gemini-decision-1, typesafe/jev-latest, or workers-ai/@cf/cloudflare/clef-flash"
             },
             input: %{
-              description: "What to evaluate: plain text, a JSON object, or an array of multimodal parts"
+              description:
+                "What to evaluate: plain text, a JSON object, or an array of parts: {type: \"text\", text}, and photos as {type: \"image\", data: <base64>, mime_type: \"image/jpeg\"} or OpenAI's {type: \"image_url\", image_url: {url: \"data:image/jpeg;base64,...\"}}. Clef takes up to 4 images (PNG, JPEG or WebP), each costing up to about 1,000 input tokens, so send each at no more than 1 megapixel"
             },
             questions: %{
               type: "object",
@@ -316,9 +317,9 @@ defmodule AiGateway do
     {status, answered}
   end
 
-  # Sends a decision request to the provider: translates the tiny endpoint/field differences between Google's
-  # Gemini Decisions API (`input` at `/decisions`, `x-goog-api-key`), Cloudflare Workers AI (`state` at
-  # `/run/<model>`), and Typesafe System One (`state` at `/systemone`).
+  # Sends a decision request to the provider: translates the differences between Google's Gemini Decisions API
+  # (`input` at `/decisions`, `x-goog-api-key`, image parts as they are), Cloudflare Workers AI (`state` at
+  # `/run/<model>`, images in `images`) and Typesafe System One (`state` at `/systemone`, images in `assets`).
   defp decision(call, provider, model, request) do
     {owner, item} = provider!(call, provider)
     on = owner(call, owner)
@@ -334,17 +335,48 @@ defmodule AiGateway do
           }
 
         String.ends_with?(url, "/ai/v1") ->
+          {rest, images} = split_images(request["input"])
+          state = Map.put(Map.drop(request, ["model", "input"]), "state", rest)
+
+          if length(images) > 4,
+            do:
+              raise(OneCore.Status.Error,
+                code: :invalid_argument,
+                reason: "TOO_MANY_IMAGES",
+                domain: "ai-gateway",
+                message: "Clef takes at most 4 images, and this has #{length(images)}."
+              )
+
           {
             String.replace_suffix(url, "/v1", "") <> "/run/" <> model,
             %{"authorization" => "Bearer {{api_key}}", "content-type" => "application/json"},
-            request |> Map.delete("model") |> Map.delete("input") |> Map.put("state", request["input"])
+            if(images == [],
+              do: state,
+              else: Map.put(state, "images", for({mime, data} <- images, do: %{"content_type" => mime, "base64" => data}))
+            )
           }
 
         true ->
+          {rest, images} = split_images(request["input"])
+          refs = for {_image, n} <- Enum.with_index(images, 1), do: "image-#{n}"
+
+          assets =
+            for {{mime, data}, ref} <- Enum.zip(images, refs), into: %{} do
+              {ref, %{"type" => "image", "format" => String.replace_prefix(mime, "image/", ""), "data_base64" => data}}
+            end
+
+          body = request |> Map.delete("input") |> Map.put("model", model)
+
           {
             url <> "/systemone",
-            %{"authorization" => "Bearer {{api_key}}", "content-type" => "application/json"},
-            request |> Map.delete("input") |> Map.put("model", model) |> Map.put("state", request["input"])
+            Map.merge(
+              %{"authorization" => "Bearer {{api_key}}", "content-type" => "application/json"},
+              if(images == [], do: %{}, else: %{"typesafe-danger-zone-images" => "true"})
+            ),
+            if(images == [],
+              do: Map.put(body, "state", rest),
+              else: body |> Map.put("state", List.wrap(rest) ++ refs) |> Map.put("assets", assets)
+            )
           }
       end
 
@@ -360,6 +392,36 @@ defmodule AiGateway do
     %{"status" => status, "body" => answered} = Call.tool(on, "vault", "fetch", fetch)
     {status, answered}
   end
+
+  # Takes the image parts out of a decision's `input` when it's a list of parts, as `{the other parts, images}`,
+  # each image as `{mime type, base64}`. An image is a part in Gemini's shape, `{type: "image", data, mime_type}`,
+  # or OpenAI's, `{type: "image_url", image_url: {url: "data:<mime type>;base64,<data>"}}`.
+  defp split_images(parts) when is_list(parts) do
+    parts = Enum.map(parts, &{&1, image(&1)})
+    {for({part, nil} <- parts, do: part), for({_part, image} when image != nil <- parts, do: image)}
+  end
+
+  defp split_images(input), do: {input, []}
+
+  defp image(%{"type" => "image", "data" => data, "mime_type" => mime}), do: {mime, data}
+
+  defp image(%{"type" => "image_url", "image_url" => image_url}) do
+    url = if is_map(image_url), do: image_url["url"], else: image_url
+
+    case Regex.run(~r/\Adata:([^;,]+);base64,(.*)\z/s, to_string(url)) do
+      [_, mime, data] ->
+        {mime, data}
+
+      nil ->
+        raise OneCore.Status.Error,
+          code: :invalid_argument,
+          reason: "IMAGE_NOT_DATA",
+          domain: "ai-gateway",
+          message: "An image is sent as a data URL, data:image/jpeg;base64,..., or as {type: \"image\", data, mime_type}."
+    end
+  end
+
+  defp image(_part), do: nil
 
   # The machines that have the model, this one first, until one answers.
   defp ask_machines(servers, call, model, body) do
