@@ -1,8 +1,8 @@
 defmodule StayAwake do
   @moduledoc """
   Stay Awake: a Mac it's on for doesn't sleep while it's plugged in, even with its lid shut and its display off,
-  so its person's other devices and their agents can still reach it. On battery it sleeps as usual. Its service,
-  `StayAwake.Mac`, on each Mac it's installed on, holds that Mac awake, and keeps whether it's on.
+  so its person's other devices and their agents can still reach it. On battery it sleeps as usual. It asks each of
+  its person's Macs where the One App is open, through the app's runner of commands (`StayAwake.Mac`).
   """
   @behaviour OneCore.App
   alias StayAwake.Mac
@@ -11,7 +11,7 @@ defmodule StayAwake do
   # often (seconds) while the widget shows.
   @refresh 60
 
-  @device %{type: "string", description: "the Mac, by name, as `services` names it; else the first that has Stay Awake"}
+  @device %{type: "string", description: "the Mac, by name, as `macs` names it; else the first of yours with the One App open"}
 
   # How Stay Awake stands on a Mac.
   @status %{
@@ -28,11 +28,11 @@ defmodule StayAwake do
   def icon, do: "client/icon.svg"
 
   @impl true
-  def requires, do: %{"core" => ">= 0.37.184"}
+  def requires, do: %{"core" => ">= 0.38.5"}
 
-  # Its switch is a group on the Mac's page in Settings, where its service runs.
+  # Its switch is a group on a device's page in Settings, which shows it where the device is a Mac.
   @impl true
-  def settings, do: [%{in: "device", component: "mac", service: true}]
+  def settings, do: [%{in: "device", component: "mac", kinds: ["app"]}]
 
   @impl true
   def widgets, do: [%{tool: "widget", sizes: ["2x2", "4x2"]}]
@@ -97,10 +97,9 @@ defmodule StayAwake do
   end
 
   @impl true
-  def call("status", inputs, call), do: OneCore.Service.call(call, Mac, :status, [], mac(call, inputs["device"]))
+  def call("status", inputs, call), do: Mac.status(call, mac(call, inputs["device"]))
 
-  def call("set", %{"on" => on} = inputs, call),
-    do: OneCore.Service.call(call, Mac, :set, [on], mac(call, inputs["device"]))
+  def call("set", %{"on" => on} = inputs, call), do: Mac.set(call, mac(call, inputs["device"]), on)
 
   # Each Mac's switch, with a grey line saying how it stands, or for one that's off, when it was last seen.
   def call("widget", _inputs, call) do
@@ -131,44 +130,23 @@ defmodule StayAwake do
       else: %{part: "column", gap: 8, refresh: @refresh, parts: rows}
   end
 
-  # A Mac that's off isn't asked: it says when it was last seen instead.
+  # Each of the caller's Macs with the One App open, asked together: one that doesn't answer says why.
   def call("macs", _inputs, call) do
-    macs =
-      for server <- OneCore.Service.servers(call, Mac) do
-        status =
-          case OneCore.Service.seen(server) do
-            seen when is_integer(seen) ->
-              %{"problem" => "It's off.", "seen" => seen}
-
-            # On, or nothing keeps who's on, as with no address.
-            _ ->
-              try do
-                OneCore.Service.call(call, Mac, :status, [], server)
-              rescue
-                problem -> %{"problem" => Exception.message(problem)}
-              end
-          end
-
-        status |> Map.put("name", OneCore.Service.name(server)) |> Map.put("server", server)
-      end
-
-    %{macs: macs}
+    {answered, failed} = OneCore.Asks.each(Mac.macs(call), &Mac.status(call, &1))
+    named = &%{"name" => &1.name, "device" => &1.key}
+    %{macs: for({mac, status} <- answered, do: Map.merge(status, named.(mac))) ++ for({mac, why} <- failed, do: Map.put(named.(mac), "problem", why))}
   end
 
-  # The server that is the Mac called `name`, or the first that has Stay Awake.
+  # The caller's Mac called `name`, or the first of theirs with the One App open.
   defp mac(call, name) do
-    servers = OneCore.Service.servers(call, Mac)
+    macs = Mac.macs(call)
 
     cond do
-      servers == [] ->
-        raise "No Mac has Stay Awake yet: `install_service --app stay-awake --service StayAwake.Mac` runs it on one."
-
-      name == nil ->
-        hd(servers)
-
+      macs == [] -> raise OneCore.Call.Refused, "None of your Macs has the One App open."
+      name == nil -> hd(macs)
       true ->
-        Enum.find(servers, &(String.downcase(OneCore.Service.name(&1) || "") == String.downcase(name))) ||
-          raise "No Mac called #{name} has Stay Awake. It's on #{Enum.map_join(servers, ", ", &OneCore.Service.name/1)}."
+        Enum.find(macs, &(String.downcase(&1.name) == String.downcase(name))) ||
+          raise OneCore.Call.Refused, "None of your Macs with the One App open is called #{name}: they're #{Enum.map_join(macs, ", ", & &1.name)}."
     end
   end
 

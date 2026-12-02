@@ -5,14 +5,14 @@ import { call, changed, List, Problem, Row, Spinner, Switch, toast } from "ui"
 /** A Mac with Stay Awake, as `stay-awake_macs` answers it. */
 interface Mac {
   name: string
-  server: string
+  device: string
   on?: boolean
   plugged_in?: boolean
   problem?: string
 }
 
-export default function StayAwake(props: { server?: string }) {
-  const answer = createProjection(() => call("stay-awake_macs").then((text): { mac?: Mac } => ({ mac: (JSON.parse(text).macs as Mac[]).find((mac) => mac.server === props.server) })))
+export default function StayAwake(props: { device?: string }) {
+  const answer = createProjection(() => call("stay-awake_macs").then((text): { mac?: Mac } => ({ mac: (JSON.parse(text).macs as Mac[]).find((mac) => mac.device === props.device) })))
   const mac = () => answer.mac
   changed(() => refresh(answer))
   const set = async (on: boolean) => {

@@ -1,144 +1,87 @@
 defmodule StayAwake.Mac do
   @moduledoc """
-  Holds its Mac awake while Stay Awake is on: `caffeinate -s` keeps a Mac from sleeping, lid shut or not, and
-  macOS honours that only on power, so on battery it sleeps as usual. It's on unless turned off, which it keeps
-  in its folder as a file named `off`.
+  Holds a Mac awake while Stay Awake is on for it: `caffeinate -s` keeps a Mac from sleeping, lid shut or not, and
+  macOS honours that only on power, so on battery it sleeps as usual. It's asked of the Mac through the One App open
+  there, whose runner of commands (Remote Shell's, `remote-shell_run`) runs each as its person.
 
-  `caffeinate` runs as a launchd agent of the Mac's user (`~/Library/LaunchAgents/app.theone.stay-awake.plist`,
-  kept alive by launchd), not as a program of this service: so the Mac stays held while the server restarts,
-  crashes or doesn't start, and it can still be reached to fix it. The agent is added when it's turned on, if it
-  isn't there already, and goes when it's turned off, and when this service stops for good: uninstalled, or its
-  app is.
+  `caffeinate` runs as a launchd agent of the Mac's user (`~/Library/LaunchAgents/app.theone.stay-awake.plist`, kept
+  alive by launchd), not as a program of the app's: so the Mac stays held while the app restarts or updates, and it
+  can still be reached to fix it. Stay Awake is on for a Mac while the agent's there.
   """
-  use GenServer
-  @behaviour OneCore.Service
+  alias OneCore.Devices
 
   @label "app.theone.stay-awake"
 
-  @impl OneCore.Service
-  def called, do: "Stay Awake on this Mac"
+  # Says, a word a line, whether the agent is there (`on`), whether its caffeinate asserts PreventSystemSleep, as
+  # `pmset -g assertions` lists it, "pid 123(caffeinate): [0x…] 00:01:02 PreventSystemSleep named: …" (`holding`),
+  # and whether the Mac is on power, which pmset's first line of `-g ps` names: "Now drawing from 'AC Power'".
+  @status """
+  agent=gui/$(id -u)/#{@label}
+  if launchctl print "$agent" >/dev/null 2>&1; then
+    echo on
+    pid=$(launchctl print "$agent" | awk '/^[[:space:]]*pid = /{print $3; exit}')
+    [ -n "$pid" ] && pmset -g assertions | grep -q "pid $pid(caffeinate):.*PreventSystemSleep" && echo holding
+  fi
+  pmset -g ps | head -1 | grep -q "AC Power" && echo plugged_in
+  exit 0
+  """
 
-  @impl OneCore.Service
-  def os, do: ["darwin"]
+  @plist """
+  <?xml version="1.0" encoding="UTF-8"?>
+  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+  <plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>#{@label}</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>/usr/bin/caffeinate</string>
+      <string>-s</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+  </dict>
+  </plist>
+  """
 
-  @impl OneCore.Service
-  def needs do
-    "A Mac: macOS's caffeinate, which keeps it from sleeping while it's plugged in, run by launchd, and pmset, which says whether it is."
+  # The agent is left as it is when it's there already, so the Mac is never held twice, nor let go meanwhile.
+  @on """
+  plist=~/Library/LaunchAgents/#{@label}.plist
+  if ! launchctl print gui/$(id -u)/#{@label} >/dev/null 2>&1; then
+    mkdir -p ~/Library/LaunchAgents
+    cat > "$plist" <<'PLIST'
+  #{@plist}PLIST
+    launchctl bootstrap gui/$(id -u) "$plist"
+  fi
+  """
+
+  @off """
+  launchctl bootout gui/$(id -u)/#{@label} 2>/dev/null
+  rm -f ~/Library/LaunchAgents/#{@label}.plist
+  exit 0
+  """
+
+  @doc "The caller's Macs with the One App open, as `OneCore.Devices.mine/2` gives them."
+  def macs(call), do: Enum.filter(Devices.mine(call, "remote-shell"), &(&1.os == "macos"))
+
+  @doc "Whether Stay Awake is on for `mac`, whether it's holding it awake now, and whether it's plugged in."
+  def status(call, mac) do
+    said = String.split(run!(call, mac, @status))
+    %{"on" => "on" in said, "holding" => "holding" in said, "plugged_in" => "plugged_in" in said}
   end
 
-  @doc "Whether Stay Awake is on, whether it's holding the Mac awake now, and whether the Mac is plugged in."
-  def status(service), do: GenServer.call(service, :status)
-
-  @doc "Turns Stay Awake on or off, and gives `status/1` after."
-  def set(service, on), do: GenServer.call(service, {:set, on})
-
-  @impl GenServer
-  def init(_) do
-    for program <- ["caffeinate", "pmset", "launchctl"],
-        System.find_executable(program) == nil,
-        do: raise("This machine has no #{program}: Stay Awake keeps a Mac awake")
-
-    off = Path.join(OneCore.Service.folder(self()), "off")
-    hold(not File.exists?(off))
-    {:ok, %{off: off}}
+  @doc "Turns Stay Awake on or off for `mac`, and gives `status/2` after."
+  def set(call, mac, on) do
+    run!(call, mac, if(on, do: @on, else: @off))
+    status(call, mac)
   end
 
-  @impl GenServer
-  def handle_call(:status, _from, state), do: {:reply, status_of(state), state}
-
-  def handle_call({:set, on}, _from, state) do
-    if on, do: File.rm_rf!(state.off), else: File.write!(state.off, "")
-    hold(on)
-    {:reply, status_of(state), state}
-  end
-
-  # It's removed when it's no longer to run on this Mac: it, or its app, was uninstalled. The server stopping or
-  # crashing ends it otherwise, and leaves the Mac held.
-  @impl GenServer
-  def terminate({:shutdown, :removed}, _state), do: hold(false)
-  def terminate(_why, _state), do: :ok
-
-  # The agent is left as it is when it's already there, so the Mac is never held twice, nor let go meanwhile.
-  defp hold(true) do
-    if agent() == nil do
-      File.mkdir_p!(Path.dirname(plist()))
-      File.write!(plist(), plist_for(System.find_executable("caffeinate")))
-      launchctl(["bootstrap", domain(), plist()])
+  defp run!(call, mac, script) do
+    case Devices.ask!(call, mac, "remote-shell", "run", %{command: script, timeout: 30}) do
+      %{"exit" => 0, "stdout" => out} -> out
+      %{"stderr" => why} -> raise "#{mac.name} couldn't do it: #{String.trim(why)}"
     end
-
-    :ok
-  end
-
-  defp hold(false) do
-    if agent() != nil, do: launchctl(["bootout", "#{domain()}/#{@label}"])
-    File.rm_rf!(plist())
-    :ok
-  end
-
-  defp plist, do: Path.expand("~/Library/LaunchAgents/#{@label}.plist")
-
-  defp plist_for(caffeinate) do
-    """
-    <?xml version="1.0" encoding="UTF-8"?>
-    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-    <plist version="1.0">
-    <dict>
-      <key>Label</key>
-      <string>#{@label}</string>
-      <key>ProgramArguments</key>
-      <array>
-        <string>#{caffeinate}</string>
-        <string>-s</string>
-      </array>
-      <key>RunAtLoad</key>
-      <true/>
-      <key>KeepAlive</key>
-      <true/>
-    </dict>
-    </plist>
-    """
-  end
-
-  # The domain of the Mac's user, whose agents run while they're logged in.
-  defp domain do
-    {uid, 0} = System.cmd("id", ["-u"])
-    "gui/#{String.trim(uid)}"
-  end
-
-  # How launchd describes the agent, while it has it: `nil` otherwise.
-  defp agent do
-    case System.cmd(System.find_executable("launchctl"), ["print", "#{domain()}/#{@label}"],
-           stderr_to_stdout: true
-         ) do
-      {output, 0} -> output
-      _ -> nil
-    end
-  end
-
-  defp launchctl(arguments) do
-    case System.cmd(System.find_executable("launchctl"), arguments, stderr_to_stdout: true) do
-      {_output, 0} ->
-        :ok
-
-      {output, status} ->
-        raise "launchctl #{Enum.join(arguments, " ")} failed (#{status}): #{String.trim(output)}"
-    end
-  end
-
-  # Holding is the agent's caffeinate asserting PreventSystemSleep, as `pmset -g assertions` lists it:
-  # "pid 123(caffeinate): [0x…] 00:01:02 PreventSystemSleep named: …". pmset's first line of `-g ps` names where
-  # the power comes from: "Now drawing from 'AC Power'".
-  defp status_of(state) do
-    {power, _status} = System.cmd(System.find_executable("pmset"), ["-g", "ps"])
-    plugged_in = String.contains?(hd(String.split(power, "\n")), "AC Power")
-    %{on: not File.exists?(state.off), holding: asserting?(agent()), plugged_in: plugged_in}
-  end
-
-  defp asserting?(nil), do: false
-
-  defp asserting?(agent) do
-    pid = with [_, pid] <- Regex.run(~r/^\s*pid = (\d+)$/m, agent), do: pid
-    {assertions, _status} = System.cmd(System.find_executable("pmset"), ["-g", "assertions"])
-    Regex.match?(~r/pid #{pid}\(caffeinate\):.*PreventSystemSleep/, assertions)
   end
 end
