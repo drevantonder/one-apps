@@ -57,6 +57,9 @@ defmodule AgentsMd.Writer do
   end
 
   defp sync(state) do
+    # One started by a version before Macs were written keeps its state through the update, which has no `sent`.
+    state = Map.put_new(state, :sent, %{})
+
     case OneCore.Service.acts_for() do
       [] -> state
       [who | _] ->
