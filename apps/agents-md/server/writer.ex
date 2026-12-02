@@ -229,7 +229,8 @@ defmodule AgentsMd.Writer do
   # written there by `script/1` as `write_all/2` writes them here.
   defp send_to_macs(who, files, state) do
     tar = tar(files)
-    hash = :crypto.hash(:sha256, tar)
+    # Of what's in it, not the .tar.gz, which stamps each file with the time it's made.
+    hash = :crypto.hash(:sha256, :erlang.term_to_binary(files, [:deterministic]))
     now = System.monotonic_time(:millisecond)
 
     for key <- OneCore.Server.devices(),
