@@ -158,7 +158,7 @@ defmodule AiGateway do
 
     why = if response == nil, do: problem(provider, status, answered)
     attributes = %{"gen_ai.operation.name" => "chat", "gen_ai.provider.name" => provider, "gen_ai.request.model" => id}
-    record(call, [%{"name" => "chat #{id}", "attributes" => attributes, "took" => took, "error" => why}])
+    record(call, [%{"name" => "chat #{id}", "kind" => "client", "attributes" => attributes, "took" => took, "error" => why}])
 
     if response == nil,
       do:
@@ -170,7 +170,7 @@ defmodule AiGateway do
           message: why
         )
 
-    used(call, id, response["usage"])
+    used(call, attributes, response["usage"])
     response
   end
 
@@ -357,20 +357,18 @@ defmodule AiGateway do
   defp code(status) when status >= 500, do: :internal
   defp code(_status), do: :failed_precondition
 
-  # What Telemetry keeps, where it's added: names, sizes and outcomes, never what was asked or answered.
+  # What GreptimeDB keeps, where it's installed: names, sizes and outcomes, never what was asked or answered.
   defp record(call, records) do
-    if Enum.any?(Call.apps(call), &(&1.name == "telemetry")),
+    if Enum.any?(Call.apps(call), &(&1.name == "greptimedb")),
       do:
-        Call.tool(call, "telemetry", "record", %{
+        Call.tool(call, "greptimedb", "record", %{
           "records" => Enum.map(records, &Map.reject(&1, fn {_, v} -> v == nil end))
         })
   end
 
   # What a model said it used: its tokens in and out, and what it cost where the endpoint says, as OpenRouter's
-  # does. Telemetry reads them as AI Gateway's spending.
-  defp used(call, id, %{} = usage) do
-    model = %{"gen_ai.request.model" => id}
-
+  # does. They're what AI Gateway spent, in GreptimeDB.
+  defp used(call, model, %{} = usage) do
     tokens =
       for {type, tokens} <- [{"input", usage["prompt_tokens"]}, {"output", usage["completion_tokens"]}],
           is_integer(tokens),
@@ -388,7 +386,7 @@ defmodule AiGateway do
     if tokens ++ cost != [], do: record(call, tokens ++ cost)
   end
 
-  defp used(_call, _id, _usage), do: :ok
+  defp used(_call, _model, _usage), do: :ok
 
   # A machine that's off says when it was last seen, which its screen says in its grey line, and isn't asked.
   defp machine(call, server) do

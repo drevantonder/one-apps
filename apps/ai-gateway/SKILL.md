@@ -62,5 +62,5 @@ An app asks a model by requiring this app, and names the model it was written fo
 - `chat_completions(call, request)` takes the tool's inputs by string keys and gives its answer, or raises. A
   provider may have no key yet, or be down, so whatever uses it keeps working without an answer.
 - What a model says is its guess. Show it as one, and let the person change it.
-- Each completion is a span in Telemetry (`chat <model>`), and its tokens and cost, where the provider says,
+- Each completion is a span in GreptimeDB (`chat <model>`), and its tokens and cost, where the provider says,
   are AI Gateway's spending there (`gen_ai.client.token.usage`, `gen_ai.client.cost`).
