@@ -8,12 +8,18 @@ defmodule AgentsMd.Writer do
   A file starts with a comment saying where it's kept, and is written or replaced with a symlink only if it's missing
   or what's under that comment is a text AGENTS.md has had, so an edit made on the device is never overwritten;
   `agents-md_set` changes it for every device.
+
+  Its person's Macs with the One App open, which run no server, get the same through Remote Shell (`remote-shell_run`):
+  the files as a .tar.gz and a script that writes them as this does here. They're sent when they change, and every ten
+  minutes, so what's deleted there comes back.
   """
   use GenServer
   require Logger
   @behaviour OneCore.Service
 
   @every 60_000
+  # How long a Mac's files are left as they were sent before they're sent again, in milliseconds.
+  @again 600_000
 
   # A skill's folder this service keeps has this file in it. It's the name the app as it ran before marked its
   # skills with, so a device that had them is taken over rather than left with two of each; `@built_in` was the
@@ -38,7 +44,7 @@ defmodule AgentsMd.Writer do
   @impl GenServer
   def init(_) do
     send(self(), :write)
-    {:ok, %{logged: MapSet.new()}}
+    {:ok, %{logged: MapSet.new(), sent: %{}}}
   end
 
   @impl GenServer
@@ -53,7 +59,9 @@ defmodule AgentsMd.Writer do
   defp sync(state) do
     case OneCore.Service.acts_for() do
       [] -> state
-      [who | _] -> write_all(OneCore.Service.app(self(), who, :files), state)
+      [who | _] ->
+        files = OneCore.Service.app(self(), who, :files)
+        send_to_macs(who, files, write_all(files, state))
     end
   rescue
     problem -> log_once(state, "couldn't write them: " <> Exception.message(problem))
@@ -70,9 +78,7 @@ defmodule AgentsMd.Writer do
   defp instructions("", _revisions, _home, state), do: state
 
   defp instructions(text, revisions, home, state) do
-    text =
-      "<!-- AGENTS.md in the One App keeps this the same on every device: change it with agents-md_set (`one agents-md set`), and add a skill for every agent with agents-md_skill_set. Edited here, it stays on this device and stops updating for every tool linked to it. -->\n\n" <>
-        under_comment(text) <> "\n"
+    text = instructions_text(text)
 
     written = MapSet.new(revisions, &under_comment/1)
 
@@ -92,6 +98,11 @@ defmodule AgentsMd.Writer do
     for link <- links, File.dir?(Path.dirname(link)), reduce: state do
       state -> symlink(link, canonical, written, state)
     end
+  end
+
+  defp instructions_text(text) do
+    "<!-- AGENTS.md in the One App keeps this the same on every device: change it with agents-md_set (`one agents-md set`), and add a skill for every agent with agents-md_skill_set. Edited here, it stays on this device and stops updating for every tool linked to it. -->\n\n" <>
+      under_comment(text) <> "\n"
   end
 
   defp write_if_ours(file, text, written, state) do
@@ -209,6 +220,97 @@ defmodule AgentsMd.Writer do
         File.rename!(writing, folder)
         state
     end
+  end
+
+  # Each of `who`'s Macs with the One App open: the files, sent where they changed or were sent long enough ago, and
+  # written there by `script/1` as `write_all/2` writes them here.
+  defp send_to_macs(who, files, state) do
+    tar = tar(files)
+    hash = :crypto.hash(:sha256, tar)
+    now = System.monotonic_time(:millisecond)
+
+    for key <- OneCore.Server.devices(),
+        OneCore.Hooks.whose(key) == who,
+        not match?({^hash, at} when now - at < @again, state.sent[key]),
+        {:ok, %{"os" => "macos"}} <- [OneCore.Devices.ask(key, "remote-shell", "about", %{})],
+        reduce: state do
+      state ->
+        case OneCore.Devices.ask(key, "remote-shell", "run", %{command: script(tar), by: who, timeout: 60}) do
+          {:ok, %{"exit" => 0, "stderr" => said}} -> log_said(%{state | sent: Map.put(state.sent, key, {hash, now})}, said)
+          {:ok, ran} -> log_once(state, "couldn't write them on a Mac: #{ran["stderr"] || ran["error"]}")
+          {:error, why} -> log_once(state, "couldn't write them on a Mac: #{why}")
+        end
+    end
+  end
+
+  defp log_said(state, said), do: Enum.reduce(String.split(said, "\n", trim: true), state, &log_once(&2, "on a Mac, " <> &1, :info))
+
+  # The files as a .tar.gz: `AGENTS.md` as it's written, `written` with the SHA-256 of each text AGENTS.md has had
+  # under its comment, a line each, and each skill in `skills/`, with its marker.
+  defp tar(%{"text" => text, "skills" => skills, "revisions" => revisions}) do
+    sha = &Base.encode16(:crypto.hash(:sha256, under_comment(&1)), case: :lower)
+    marker = "This skill is kept the same on every device. Change it with agents-md_skill_set; delete this file to take the folder over.\n"
+
+    skills =
+      for {name, files} <- skills, not Enum.any?(Map.keys(files), &AgentsMd.outside?/1), {path, body} <- Map.put(files, @marker, marker),
+          do: {String.to_charlist("skills/#{name}/#{path}"), body}
+
+    agents = if text == "", do: [], else: [{~c"AGENTS.md", instructions_text(text)}]
+    entries = agents ++ [{~c"written", Enum.map_join(revisions, &(sha.(&1) <> "\n"))} | Enum.sort(skills)]
+    file = Path.join(System.tmp_dir!(), "agents-md-#{System.unique_integer([:positive])}.tar.gz")
+
+    try do
+      :ok = :erl_tar.create(String.to_charlist(file), entries, [:compressed])
+      File.read!(file)
+    after
+      File.rm(file)
+    end
+  end
+
+  # What a Mac runs, in its person's home, to write the files in `tar` as `write_all/2` does.
+  defp script(tar) do
+    """
+    set -e
+    cd "$HOME"
+    here=$(mktemp -d); trap 'rm -rf "$here"' EXIT
+    printf %s '#{Base.encode64(tar)}' | base64 -d | tar -xzf - -C "$here"
+    ours() { grep -qx "$(perl -0777 -pe 's/\\A<!--.*?-->\\s*//s; s/\\s+\\z//' "$1" | shasum -a 256 | cut -d' ' -f1)" "$here/written"; }
+    canonical="$HOME/.agents/AGENTS.md"
+    if [ -e "$here/AGENTS.md" ]; then
+      mkdir -p .agents
+      if [ ! -e .agents/AGENTS.md ] || cmp -s .agents/AGENTS.md "$here/AGENTS.md" || ours .agents/AGENTS.md; then
+        cmp -s .agents/AGENTS.md "$here/AGENTS.md" || cp "$here/AGENTS.md" .agents/AGENTS.md
+      else
+        echo "left $canonical alone: it was edited on this device" >&2
+      fi
+      for link in .codex/AGENTS.md .config/amp/AGENTS.md .config/opencode/AGENTS.md .claude/CLAUDE.md .fx/AGENTS.md .gemini/AGENTS.md; do
+        [ -d "$(dirname "$link")" ] || continue
+        if [ -L "$link" ]; then
+          [ "$(readlink "$link")" = "$canonical" ] || echo "left $link alone: it links somewhere else" >&2
+        elif [ ! -e "$link" ]; then
+          ln -s "$canonical" "$link"
+        elif ours "$link"; then
+          rm -f "$link.linking"; ln -s "$canonical" "$link.linking"; mv -f "$link.linking" "$link"
+        else
+          echo "left $link alone: it was edited on this device" >&2
+        fi
+      done
+    fi
+    for root in .claude/skills .agents/skills .gemini/config/skills; do
+      [ -d "$(dirname "$root")" ] || continue
+      mkdir -p "$root"
+      for skill in "$here"/skills/*; do
+        [ -d "$skill" ] || continue
+        folder="$root/$(basename "$skill")"
+        if [ -e "$folder" ] && [ ! -f "$folder/#{@marker}" ] && [ ! -f "$folder/#{@built_in}" ]; then echo "left $folder alone: it isn't a skill AGENTS.md keeps" >&2; continue; fi
+        if [ -f "$folder/#{@marker}" ] && diff -rq "$skill" "$folder" >/dev/null; then continue; fi
+        rm -rf "$folder.writing"; cp -R "$skill" "$folder.writing"; rm -rf "$folder"; mv "$folder.writing" "$folder"
+      done
+      for folder in "$root"/*; do
+        [ -e "$here/skills/$(basename "$folder")" ] || [ ! -f "$folder/#{@marker}" ] || rm -rf "$folder"
+      done
+    done
+    """
   end
 
   # Says each problem once, not every minute.
