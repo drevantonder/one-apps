@@ -1,5 +1,5 @@
 defmodule IMessage do
-  @moduledoc "iMessage: the user's Messages on their Mac, iMessage and SMS, through its service there, `IMessage.Helper`."
+  @moduledoc "iMessage: the user's Messages on their Mac, iMessage and SMS, through the One App there (`IMessage.Helper`)."
   @behaviour OneCore.App
 
   # It has no app, so it says how it's called and drawn where it's shown, as the App Store.
@@ -7,7 +7,7 @@ defmodule IMessage do
   def icon, do: "icon.png"
 
   @impl true
-  def requires, do: %{"core" => ">= 0.32.47"}
+  def requires, do: %{"core" => ">= 0.38.5"}
 
   @chat "the chat: its name as imessage_chats gives it, a part of the name only one chat has, or its id; or a phone number with its country code (+61 400 000 000) or an email address"
   @since %{
@@ -136,7 +136,7 @@ defmodule IMessage do
 
   @impl true
   def call(tool, inputs, call) do
-    answer = OneCore.Service.call(call, IMessage.Helper, :ask, [tool, inputs])
+    answer = IMessage.Helper.ask(call, tool, inputs)
 
     # The helper on the Mac says to whom a message went as a sentence, and stays as it is: a changed helper is a new
     # app to macOS, which asks its person again to let it control Messages.

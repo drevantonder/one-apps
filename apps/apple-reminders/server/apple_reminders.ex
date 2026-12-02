@@ -1,5 +1,5 @@
 defmodule AppleReminders do
-  @moduledoc "Apple Reminders: the user's Apple Reminders on their Mac, through its service there, `AppleReminders.Helper`."
+  @moduledoc "Apple Reminders: the user's Apple Reminders on their Mac, through the One App there (`AppleReminders.Helper`)."
   @behaviour OneCore.App
 
   # It has no app, so it says how it's called and drawn where it's shown, as the App Store.
@@ -7,7 +7,7 @@ defmodule AppleReminders do
   def icon, do: "icon.png"
 
   @impl true
-  def requires, do: %{"core" => ">= 0.32.47"}
+  def requires, do: %{"core" => ">= 0.38.5"}
 
   @id %{type: "string", description: "the reminder's id, as apple-reminders_list gives it"}
   @priority %{type: "string", enum: ["high", "medium", "low", "none"], description: "high, medium, low or none"}
@@ -144,7 +144,7 @@ defmodule AppleReminders do
 
   @impl true
   def call(tool, inputs, call) do
-    answer = OneCore.Service.call(call, AppleReminders.Helper, :ask, [tool, inputs])
+    answer = AppleReminders.Helper.ask(call, tool, inputs)
 
     case tool do
       "lists" -> %{lists: answer}

@@ -1,5 +1,5 @@
 defmodule AppleContacts do
-  @moduledoc "Apple Contacts: the user's Apple Contacts on their Mac, through its service there, `AppleContacts.Helper`."
+  @moduledoc "Apple Contacts: the user's Apple Contacts on their Mac, through the One App there (`AppleContacts.Helper`)."
   @behaviour OneCore.App
 
   # It has no app, so it says how it's called and drawn where it's shown, as the App Store.
@@ -7,7 +7,7 @@ defmodule AppleContacts do
   def icon, do: "icon.png"
 
   @impl true
-  def requires, do: %{"core" => ">= 0.32.47"}
+  def requires, do: %{"core" => ">= 0.38.5"}
 
   # A contact's card, with only what it has.
   @labeled &%{
@@ -81,7 +81,7 @@ defmodule AppleContacts do
 
   @impl true
   def call(tool, inputs, call) do
-    answer = OneCore.Service.call(call, AppleContacts.Helper, :ask, [tool, inputs])
+    answer = AppleContacts.Helper.ask(call, tool, inputs)
     if tool == "search", do: %{contacts: answer}, else: answer
   end
 end

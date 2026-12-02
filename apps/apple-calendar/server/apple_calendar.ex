@@ -1,5 +1,5 @@
 defmodule AppleCalendar do
-  @moduledoc "Apple Calendar: the user's Apple Calendar on their Mac, through its service there, `AppleCalendar.Helper`."
+  @moduledoc "Apple Calendar: the user's Apple Calendar on their Mac, through the One App there (`AppleCalendar.Helper`)."
   @behaviour OneCore.App
 
   # It has no app, so it says how it's called and drawn where it's shown, as the App Store.
@@ -7,7 +7,7 @@ defmodule AppleCalendar do
   def icon, do: "icon.png"
 
   @impl true
-  def requires, do: %{"core" => ">= 0.32.47"}
+  def requires, do: %{"core" => ">= 0.38.5"}
 
   @time "an ISO 8601 date (2026-11-01) or date-time (2026-11-01T09:00); without an offset, in the Mac's time zone"
   @id %{
@@ -160,7 +160,7 @@ defmodule AppleCalendar do
 
   @impl true
   def call(tool, inputs, call) do
-    answer = OneCore.Service.call(call, AppleCalendar.Helper, :ask, [tool, inputs])
+    answer = AppleCalendar.Helper.ask(call, tool, inputs)
 
     case tool do
       "calendars" -> %{calendars: answer}
