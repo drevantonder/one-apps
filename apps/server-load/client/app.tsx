@@ -33,7 +33,7 @@ interface Space {
 
 /** A device, as `server-load_now` answers it: its memory, CPU and GPU every 5 seconds, disk and containers. */
 interface Device {
-  server: string
+  device: string
   name: string
   os: string
   at?: number
@@ -201,7 +201,7 @@ function App() {
         <Loading fallback={<Spinner delay />}>
           <Show when={devices().length || power().length} fallback={<Empty>No device is measured yet</Empty>}>
             <View style={look.devices}>
-              <For each={devices()} keyed={(d) => d.server}>
+              <For each={devices()} keyed={(d) => d.device}>
                 {(d) => <DeviceView device={d()} />}
               </For>
               <For each={power()} keyed={(p) => p.device}>

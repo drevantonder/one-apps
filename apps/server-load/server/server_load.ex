@@ -1,10 +1,11 @@
 defmodule ServerLoad do
   @moduledoc """
-  How busy a network's machines are, each measured by a small program on it, `ServerLoad.Meter`, and whether a device
-  is on its charger, as it says with `power`; said in words, and shown as the app Device Activity and its widget.
+  How busy a person's computers and the network's servers are, each as it says itself (the device's own tool
+  `load_now`, which the One App on a computer and `one` on a server answer), and whether a device is on its charger, as
+  it says with `power`; said in words, and shown as the app Device Activity and its widget.
   """
   @behaviour OneCore.App
-  alias ServerLoad.Meter
+  alias OneCore.Devices
 
   @space %{
     type: ["object", "null"],
@@ -14,7 +15,10 @@ defmodule ServerLoad do
   # Each device's power as it last said, and since when it has been so; and each metered device's last reading.
   @schema [
     "create table power (device text primary key, name text, charging integer not null, since integer not null)",
-    "create table readings (server text primary key, at integer not null, reading text not null)"
+    "create table readings (server text primary key, at integer not null, reading text not null)",
+    # Each device's last reading, by its device key, with its name, so one that's off is still listed.
+    "drop table readings",
+    "create table readings (device text primary key, name text, at integer not null, reading text not null)"
   ]
 
   @busy %{type: "array", items: %{type: "integer"}, description: "Percent busy every 5 seconds over the last two minutes, oldest first"}
@@ -23,7 +27,7 @@ defmodule ServerLoad do
   def icon, do: "client/icon.svg"
 
   @impl true
-  def requires, do: %{"core" => ">= 0.37.182", "database" => "to keep each device's last reading and whether it's on its charger"}
+  def requires, do: %{"core" => ">= 0.38.5", "database" => "to keep each device's last reading and whether it's on its charger"}
 
   @impl true
   def entrypoints, do: [%{page: "client/index.html", runtime_version: 5}]
@@ -41,11 +45,11 @@ defmodule ServerLoad do
         ui: "client/index.html",
         runtime_version: 5,
         description:
-          "Every device that's measured, on or not, and how busy each is now: its memory, CPU, GPU and disk space, and the containers it hosts; and whether each device that says so, as a phone does, is on its charger, and since when. Answers at once with each device's last reading and refreshes stale meters in the background. Use it to pick a device or server with room for a desktop, a model or a build, or to know whether someone's phone is charging.",
+          "Every device of yours that's measured, on or not, and how busy each is now: its memory, CPU, GPU and disk space, and the containers it hosts; and whether each device that says so, as a phone does, is on its charger, and since when. Answers at once with each device's last reading and refreshes stale meters in the background. Use it to pick a device or server with room for a desktop, a model or a build, or to know whether someone's phone is charging.",
         inputs: %{
           type: "object",
           properties: %{
-            server: %{type: "string", description: "only the device with this server key; default every device"}
+            device: %{type: "string", description: "only the device with this name or device key; default every device"}
           }
         },
         outputs: %{
@@ -56,10 +60,10 @@ defmodule ServerLoad do
               items: %{
                 type: "object",
                 properties: %{
-                  server: %{type: "string", description: "Its server key"},
+                  device: %{type: "string", description: "Its device key"},
                   name: %{type: ["string", "null"]},
                   at: %{type: "integer", description: "When this reading was taken, in milliseconds since 1970"},
-                  problem: %{type: "string", description: "Why it isn't measured now: off, its meter isn't running on it, or its meter failed"},
+                  problem: %{type: "string", description: "Why it isn't measured now: it's off, or it couldn't say"},
                   seen: %{type: "integer", description: "When one that's off was last seen, in milliseconds since 1970"},
                   os: %{type: "string", description: "linux, macos or windows"},
                   processors: %{type: "integer"},
@@ -83,7 +87,7 @@ defmodule ServerLoad do
                     }
                   }
                 },
-                required: ["server", "name"]
+                required: ["device", "name"]
               }
             },
             power: %{
@@ -133,13 +137,7 @@ defmodule ServerLoad do
   def call("widget", inputs, call), do: ServerLoad.Widget.layout(devices(call), inputs["size"] || "4x4")
 
   def call("now", inputs, call) do
-    devices = devices(call, inputs["server"])
-    power = power(call)
-
-    if devices == [] and power == [],
-      do: raise("No device is measured yet. `install_service` runs ServerLoad.Meter on one.")
-
-    %{devices: devices, power: power}
+    %{devices: devices(call, inputs["device"]), power: power(call)}
   end
 
   def call("power", inputs, call) do
@@ -173,30 +171,21 @@ defmodule ServerLoad do
     end)
   end
 
-  # Every device, or the one with the server key `only`: what its meter says now, or for one that's off, when it was
-  # last seen, or for one with no meter, that it isn't measured, as Task Manager and Activity Monitor show the device
-  # they run on and a person doesn't wonder where one went. One that's known to be off isn't asked. Where nothing keeps
-  # who's on, as with no address, every one is.
+  # Every device of the caller's, or the one named `only` (by name or key): what it says now, and for one that's off,
+  # when it last said, as Task Manager and Activity Monitor show the device they run on and a person doesn't wonder
+  # where one went.
   defp devices(call, only \\ nil) do
-    metered = OneCore.Service.servers(call, Meter)
-    servers = Enum.uniq(metered ++ OneCore.Apps.covering(OneCore.User.owner(call.subject) || "network"))
-    servers = if only, do: Enum.filter(servers, &(&1 == only)), else: servers
-    {off, on} = Enum.split_with(servers, &is_integer(OneCore.Service.seen(&1)))
-    {metered_on, unmetered_on} = Enum.split_with(on, &(&1 in metered))
+    matches? = fn key, name -> only in [nil, key] or String.downcase(name || "") == String.downcase(only) end
+    on = for device <- Devices.mine(call, "load"), matches?.(device.key, device.name), do: device
+    stored = read_readings(call)
+    keys = MapSet.new(on, & &1.key)
 
     off =
-      for server <- off do
-        seen = OneCore.Service.seen(server)
-        problem = if server in metered, do: "It's off.", else: unmeasured()
-        %{"server" => server, "name" => OneCore.Service.name(server), "problem" => problem, "seen" => seen}
-      end
+      for {key, {name, at, _measured}} <- stored, key not in keys, matches?.(key, name),
+          do: %{"device" => key, "name" => name, "problem" => "It's off.", "seen" => at}
 
-    unmeasured = for server <- unmetered_on, do: %{"server" => server, "name" => OneCore.Service.name(server), "problem" => unmeasured()}
-    devices = cached_or_refresh(call, metered_on) ++ unmeasured ++ off
-    Enum.sort_by(without_devices(devices), &String.downcase(&1["name"] || ""))
+    Enum.sort_by(without_devices(cached_or_refresh(call, on, stored) ++ off), &String.downcase(&1["name"] || ""))
   end
-
-  defp unmeasured, do: "Not measured: its meter isn't running on it."
 
   # A container that is a device itself is listed as that device, with its own readings, and not again under its host.
   # One that's on says it's a container; one that's off, as a server is while it restarts on an update, says nothing,
@@ -209,9 +198,6 @@ defmodule ServerLoad do
     end
   end
 
-  # How long a machine has to answer, in milliseconds: a meter that doesn't answer in 3 s says so itself
-  # (`ServerLoad.Meter`), and a machine that doesn't answer at all isn't waited on for much longer.
-  @answer 4_000
   # A reading younger than this (ms) isn't refreshed again: the page asks every 5 s, so each poll refreshes once,
   # while bursts from `changed` notices don't stampede meters.
   @fresh 4_000
@@ -220,27 +206,24 @@ defmodule ServerLoad do
 
   # Answers at once with each device's last kept reading, and refreshes stale or missing meters in the background so
   # each device updates as its own meter answers without waiting on the slowest one.
-  defp cached_or_refresh(_call, []), do: []
-
-  defp cached_or_refresh(call, servers) do
-    stored = read_readings(call)
+  defp cached_or_refresh(call, devices, stored) do
     now_ms = System.os_time(:millisecond)
 
     stale =
-      Enum.filter(servers, fn server ->
-        case Map.get(stored, server) do
-          {at, _measured} -> now_ms - at >= @fresh
+      Enum.filter(devices, fn device ->
+        case Map.get(stored, device.key) do
+          {_name, at, _measured} -> now_ms - at >= @fresh
           nil -> true
         end
       end)
 
     if stale != [], do: refresh_async(call, stale, stored)
 
-    for server <- servers do
-      base = %{"server" => server, "name" => OneCore.Service.name(server)}
+    for device <- devices do
+      base = %{"device" => device.key, "name" => device.name}
 
-      case Map.get(stored, server) do
-        {at, measured} -> Map.merge(measured, Map.put(base, "at", at))
+      case Map.get(stored, device.key) do
+        {_name, at, measured} -> Map.merge(measured, Map.put(base, "at", at))
         nil -> Map.put(base, "problem", "Measuring…")
       end
     end
@@ -250,23 +233,24 @@ defmodule ServerLoad do
     database = OneCore.Call.app(call, "database")
 
     database.transaction(call, @schema, fn db ->
-      for %{"server" => server, "at" => at, "reading" => json} <- database.query(db, "select server, at, reading from readings", []),
+      for %{"device" => device, "name" => name, "at" => at, "reading" => json} <-
+            database.query(db, "select device, name, at, reading from readings", []),
           into: %{} do
-        {server, {at, JSON.decode!(json)}}
+        {device, {name, at, JSON.decode!(json)}}
       end
     end)
   end
 
-  defp refresh_async(call, servers, stored) do
-    for server <- servers do
-      key = {call.subject, server}
+  defp refresh_async(call, devices, stored) do
+    for device <- devices do
+      key = {call.subject, device.key}
 
       if claim(key) do
-        had_prior = Map.has_key?(stored, server)
+        had_prior = Map.has_key?(stored, device.key)
 
         Task.start(fn ->
           try do
-            measure_one(call, server, had_prior)
+            measure_one(call, device, had_prior)
           after
             release(key)
           end
@@ -275,38 +259,38 @@ defmodule ServerLoad do
     end
   end
 
-  defp measure_one(call, server, had_prior) do
-    {answered, failed} = OneCore.Asks.each([server], &OneCore.Service.call(call, Meter, :now, [], &1), @answer)
+  defp measure_one(call, device, had_prior) do
+    answer = Devices.ask(device.key, "load", "now", %{by: call.actor})
     at = System.os_time(:millisecond)
     database = OneCore.Call.app(call, "database")
 
-    case List.keyfind(answered, server, 0) do
-      {_server, measured} ->
+    case answer do
+      {:ok, measured} ->
         json = JSON.encode!(measured)
 
         database.transaction(call, @schema, fn db ->
           database.query(
             db,
             """
-            insert into readings (server, at, reading) values (?, ?, ?)
-            on conflict (server) do update set at = excluded.at, reading = excluded.reading
+            insert into readings (device, name, at, reading) values (?, ?, ?, ?)
+            on conflict (device) do update set name = excluded.name, at = excluded.at, reading = excluded.reading
             """,
-            [server, at, json]
+            [device.key, device.name, at, json]
           )
         end)
 
         OneCore.Call.changed(call)
 
-      nil ->
-        # Keep a prior good reading (with its age) if the meter fails transiently; record the problem only if none exists yet.
+      {:error, why} ->
+        # Keep a prior good reading (with its age) if the device fails transiently; record the problem only if none exists yet.
         if not had_prior do
-          json = JSON.encode!(%{"problem" => failed[server]})
+          json = JSON.encode!(%{"problem" => why})
 
           database.transaction(call, @schema, fn db ->
             database.query(
               db,
-              "insert into readings (server, at, reading) values (?, ?, ?) on conflict (server) do nothing",
-              [server, at, json]
+              "insert into readings (device, name, at, reading) values (?, ?, ?, ?) on conflict (device) do nothing",
+              [device.key, device.name, at, json]
             )
           end)
 

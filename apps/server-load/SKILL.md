@@ -15,6 +15,5 @@ and disk, its CPU and GPU over the last two minutes, and the containers it hosts
 work, to pick the one with most to spare. A device that's off says when it was last seen. `now` also says whether each device that tells it, as an iPhone
 does by a Shortcuts automation, is on its charger, and since when; a device says so with `power`.
 
-Each device is measured by Server Load's service `ServerLoad.Meter`, which brings a small program written in Rust
-and builds it on the device, so the device needs `rustc`. `services` says which servers run it, and
-`install_service --app server-load --service ServerLoad.Meter --server <key>` runs it on one.
+Each device measures itself: a computer while the One App is open on it, and a network server always (its `one`),
+each answering `load_now`, so there's nothing to install. Only the caller's own devices are listed.
