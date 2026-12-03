@@ -46,6 +46,30 @@ defmodule AgentsMd do
         }
       },
       %{
+        name: "files",
+        read_only: true,
+        description:
+          "AGENTS.md and every skill's files, as each device writes them where its agent tools read them: a device asks every minute, giving `have`, the `hash` of what it has, so it's answered only what's changed.",
+        inputs: %{
+          type: "object",
+          properties: %{have: %{type: "string", description: "the hash of the files the device has"}}
+        },
+        outputs: %{
+          type: "object",
+          properties: %{
+            hash: %{type: "string"},
+            text: %{type: "string", description: "AGENTS.md. Absent, with the rest, where `have` is the hash"},
+            skills: %{
+              type: "object",
+              additionalProperties: %{type: "object", additionalProperties: %{type: "string"}},
+              description: "Each skill's files' text by their paths, by its name"
+            },
+            revisions: %{type: "array", items: %{type: "string"}, description: "Every text AGENTS.md has had"}
+          },
+          required: ["hash"]
+        }
+      },
+      %{
         name: "set",
         description:
           "Replace the AGENTS.md (CLAUDE.md) every agent tool on every device gets, its instructions: all of it, so start from agents-md_get's text. agents-md_history keeps the old one.",
@@ -190,18 +214,26 @@ defmodule AgentsMd do
   def files(call) do
     database = OneCore.Call.app(call, "database")
 
-    database.transaction(call, @schema, fn db ->
-      records = records({database, db})
-      {text, skills} = state(records)
-      revisions = for %{kind: "agentsmd", data: data} <- records, do: to_string(data["text"])
-      %{"text" => text, "skills" => skills, "revisions" => revisions}
-    end)
+    database.transaction(call, @schema, fn db -> current(records({database, db})) end)
+  end
+
+  defp current(records) do
+    {text, skills} = state(records)
+    revisions = for %{kind: "agentsmd", data: data} <- records, do: to_string(data["text"])
+    %{"text" => text, "skills" => skills, "revisions" => revisions}
   end
 
   @doc "Whether a skill's file's path leads out of its folder."
   def outside?(path) do
     String.starts_with?(path, "/") or String.contains?(path, "\\") or
       Enum.any?(String.split(path, "/"), &(&1 in ["", ".", ".."]))
+  end
+
+  # What a device writes (`core/client/src/agent_files.rs`), with the hash of it, and only that where the device has it.
+  defp run("files", inputs, _call, db) do
+    files = current(records(db))
+    hash = Base.encode16(:crypto.hash(:sha256, :erlang.term_to_binary(files, [:deterministic])), case: :lower)
+    if inputs["have"] == hash, do: %{hash: hash}, else: Map.put(files, "hash", hash)
   end
 
   defp run("get", _inputs, _call, db), do: %{text: elem(state(records(db)), 0)}
