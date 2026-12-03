@@ -150,22 +150,28 @@ defmodule AIUsage do
     transaction = fn fun -> database.transaction(call, @schema, &fun.({database, &1})) end
 
     stored = transaction.(fn db -> Map.new(ids, &{&1, latest(db, &1)}) end)
-    stale = Enum.filter(ids, fn id -> Enum.all?(stored[id], &(now - &1["at"] >= @fresh)) end)
-    response = if stale != [], do: ask(call, inputs["device"])
+
+    # The machines are asked again once none of what they read is fresh: one asking reads every provider, so a
+    # provider with no account (Codex, for someone without it), which never has a reading, isn't asked about on every
+    # call, as it was, each a trip to the machines and a write (most of the 0.4 s each open of AI Usage waited, 4 Dec).
+    stale = not Enum.any?(Enum.concat(Map.values(stored)), &(now - &1["at"] < @fresh))
+    response = if stale, do: ask(call, inputs["device"])
 
     all =
-      transaction.(fn db ->
-        query(db, "delete from readings where at < ?", [now - @keep])
-
-        Enum.flat_map(ids, fn id ->
-          if id in stale, do: merge(db, id, stored[id], response, now), else: Enum.map(stored[id], &Map.put(&1, "now", now))
+      if stale do
+        transaction.(fn db ->
+          query(db, "delete from readings where at < ?", [now - @keep])
+          Enum.flat_map(ids, &merge(db, &1, stored[&1], response, now))
         end)
-      end)
+      else
+        Enum.flat_map(ids, fn id -> Enum.map(stored[id], &Map.put(&1, "now", now)) end)
+      end
 
     # A reading made now is new on its screen; one that couldn't be made changes nothing there.
     if Enum.any?(all, &(&1["at"] == now)), do: OneCore.Call.changed(call)
-    # Someone who asks and has an account is read again every five minutes from now on, by their timer.
-    if call.actor != nil and all != [], do: database.timer(call, "status", %{}, div(now, 1000) + @every, @every)
+    # Someone who asks and has an account is read again every five minutes from now on, by their timer, set as they
+    # ask with nothing fresh: what's fresh was read by it, or as they asked within the five minutes.
+    if call.actor != nil and stale and all != [], do: database.timer(call, "status", %{}, div(now, 1000) + @every, @every)
     problem = if all == [] and response, do: response[:problem]
 
     %{at: now, problem: problem, providers: Enum.map(all, &json(&1, now))}
