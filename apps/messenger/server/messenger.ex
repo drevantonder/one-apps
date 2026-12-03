@@ -1,30 +1,35 @@
 defmodule Messenger do
   @moduledoc """
-  Messenger: the user's Facebook Messenger, read and sent through messenger.com in a browser that the service
-  `Messenger.Browser` holds on a machine of theirs. Each account is a sign-in to messenger.com, named by its person
-  (Personal, Work).
+  Messenger: the user's Facebook Messenger, read and sent through messenger.com in a Chrome browser. Each account is
+  a Chrome profile of its person's (Personal, Work) signed in to messenger.com, which Chrome Profiles keeps in their
+  Vault as it keeps every site's, so nothing of the sign-in is kept here: this app's rows only say which profiles are
+  its accounts, and why one needs signing in again.
 
-  An account's session, its browser's cookies, local storage and IndexedDB, never touches a disk: it's kept as the
-  blob `sessions/<account>` of this app's own artifact, encrypted with AES-256-GCM under a key that is the
-  Vault item `Messenger <account>`, and only a server chosen to open its person's Vault opens it. Which accounts
-  there are, and why one needs signing in again, are rows of this app's database.
-
-  An account's browser is open on one machine at a time, the one its row names (`server`): its commands go there, and
-  only where that machine doesn't answer does another open it, which makes it that one's. Its `epoch`, a fencing
-  token, goes up each time a machine opens it (`claim/3`), and its session is kept only while the row still names that
-  machine at that `epoch`, so a browser that was taken over, or an account signed out, keeps nothing; the blob says
-  which `epoch` kept it (`Messenger.Browser.Rules.stays?/2`), so one from a stale owner never replaces a newer. A
-  signed-out account's row stays, as `signed_out`, so its `epoch` never goes back.
+  A command opens a browser on the account's profile as it was last saved (`chrome-profiles`' `open`, a throwaway
+  that's never saved back: it only reads), and reads or acts in messenger.com's page as Chrome's tools do, running
+  `server/page.js`'s functions in it and clicking and typing as a person does. The browser stays open for the next
+  command, and Chrome stops it once nobody has used it for a while. Where it runs is Chrome's choice: hidden on its
+  person's computer where the One App is open, or a network server's.
   """
   @behaviour OneCore.App
-  alias Messenger.Browser
+  alias OneCore.Call
 
+  @home "https://www.messenger.com/"
+  @search ~s([role="combobox"][aria-label="Search Messenger"])
+  @opened ~s([data-one="chat"])
+  @picked ~s([data-one="tag"])
+  @write ~s([role="textbox"][aria-label^="Write to"])
+
+  # An account is a row, kept while it's signed in: `why` is set while it needs signing in again.
   @schema [
     "create table accounts (name text primary key, why text, at integer not null)",
     "alter table accounts add column server text",
     "alter table accounts add column gen integer not null default 0",
     "alter table accounts add column signed_out integer not null default 0",
-    "alter table accounts rename column gen to epoch"
+    "alter table accounts rename column gen to epoch",
+    "alter table accounts drop column server",
+    "alter table accounts drop column epoch",
+    "alter table accounts drop column signed_out"
   ]
 
   @account %{
@@ -38,22 +43,15 @@ defmodule Messenger do
   def requires do
     %{
       "core" => ">= 0.34.593",
-      "database" => "to keep your messages",
-      "vault" => "to keep your Messenger sign-in"
+      "database" => "to keep which of your Chrome profiles are Messenger accounts",
+      "chrome" => "to read Messenger in a browser",
+      "chrome-profiles" => "to keep your Messenger sign-in as your Chrome profiles are kept"
     }
   end
 
-  # Its page signs an account in, as sign_in's own: it's under Accounts in the Vault, not an app on a page.
+  # It has no screen: an account is a Chrome profile, which the Vault lists and signs in.
   @impl true
   def icon, do: "icon.png"
-
-  # Each account is an item in its person's Vault, "Messenger <account>", which the Vault lists under Accounts.
-  @impl true
-  def hooks, do: ["vault.types"]
-
-  @impl true
-  def hook("vault.types", _about, _call),
-    do: [%{name: "Messenger account", section: "Accounts", prefix: "Messenger ", create: %{page: "client/sign-in.html"}}]
 
   @impl true
   def tools do
@@ -84,46 +82,8 @@ defmodule Messenger do
         }
       },
       %{
-        name: "account",
-        read_only: true,
-        ui: "client/sign-in.html",
-        path: "{account}",
-        runtime_version: 5,
-        description:
-          "One Messenger account, by its name as `accounts` lists it: whether it needs signing in again, and why. It's the Vault's screen of it, where it's signed out of; null once it's gone.",
-        inputs: %{
-          type: "object",
-          required: ["account"],
-          properties: %{account: %{type: "string", description: "the account's name"}}
-        },
-        outputs: %{
-          type: "object",
-          properties: %{
-            account: %{
-              type: ["object", "null"],
-              properties: %{
-                account: %{type: "string"},
-                ok: %{type: "boolean", description: "False when it needs signing in again"},
-                why: %{type: "string", description: "Why it needs signing in again"}
-              }
-            }
-          },
-          required: ["account"]
-        }
-      },
-      %{
-        name: "devices",
-        read_only: true,
-        description: "Your devices that run Messenger's browser, by name: where an account can be signed in.",
-        inputs: %{type: "object", properties: %{}},
-        outputs: %{
-          type: "object",
-          properties: %{devices: %{type: "array", items: %{type: ["string", "null"]}}},
-          required: ["devices"]
-        }
-      },
-      %{
         name: "chats",
+        task_support: :optional,
         read_only: true,
         description:
           "The recent Messenger chats messenger.com shows, newest first, to see what's new or unread, or find a chat to read, each with its last message. Older chats aren't reached. Takes some seconds: a browser reads it.",
@@ -153,6 +113,7 @@ defmodule Messenger do
       },
       %{
         name: "read",
+        task_support: :optional,
         description:
           "A recent chat's latest messages, as messenger.com shows them when it opens, newest last. Opening a chat marks it read, so one that was unread is marked unread again afterwards, but the sender may see it as seen.",
         inputs: %{
@@ -180,6 +141,7 @@ defmodule Messenger do
       },
       %{
         name: "search",
+        task_support: :optional,
         read_only: true,
         description:
           "Messages containing some words, across every chat, as Messenger's search finds them: to find something said when you don't know which chat. Each chat with the message where it has one match, or how many, for messenger_read.",
@@ -213,6 +175,7 @@ defmodule Messenger do
       },
       %{
         name: "send",
+        task_support: :optional,
         description:
           "Send a Messenger message, as the user, to a recent chat or to someone by their exact name. It sends a real message to a real person and can't be taken back: only what the user asked to send, to whom they asked. Says to whom it went.",
         inputs: %{
@@ -232,56 +195,26 @@ defmodule Messenger do
       },
       %{
         name: "sign_in",
-        ui: "client/sign-in.html",
-        runtime_version: 5,
+        task_support: :optional,
         description:
-          "For the user: opens a browser window on one of their devices at messenger.com, for them to sign in there themselves; never sign in for them. It's kept once their chats show. Signs the first account in again when none is given.",
+          "For the user: opens a Chrome profile's browser at messenger.com for them to sign in there themselves, under this call and in Vault on any of their devices, where they tap Save once their chats show; never sign in for them. The account is the profile's name, made if there's none. Signs the first account in again when none is given. Tell them, and notifications_send reaches their devices.",
         inputs: %{
           type: "object",
-          properties: %{
-            account: %{type: "string", description: "a name for the account, like Personal or Work"},
-            device: %{
-              type: "string",
-              description:
-                "the device whose screen they'll sign in at, by name, as messenger_devices lists them; default the first"
-            }
-          }
+          properties: %{account: %{type: "string", description: "a name for the account, like Personal or Work, which is its Chrome profile's"}}
         },
         outputs: %{
           type: "object",
           properties: %{
             account: %{type: "string", description: "The account they sign in as"},
-            device: %{type: ["string", "null"], description: "Where the window opened, at messenger.com"}
+            then: %{type: "string", description: "What to tell them"}
           },
-          required: ["account", "device"]
-        }
-      },
-      %{
-        name: "signing_in",
-        read_only: true,
-        description:
-          "Where signing an account in that sign_in started is, for the screen: opening (the window starting), waiting (for the user to sign in there), signed_in, closed (they closed the window first), timed_out (after 15 minutes), failed (with why), or none (not started on that device since its browser last started).",
-        inputs: %{
-          type: "object",
-          required: ["account"],
-          properties: %{
-            account: %{type: "string", description: "the account's name, as sign_in took it"},
-            device: %{type: "string", description: "the device sign_in opened the window on, by name; default the first"}
-          }
-        },
-        outputs: %{
-          type: "object",
-          properties: %{
-            state: %{type: "string", enum: ~w(none opening waiting signed_in closed timed_out failed)},
-            why: %{type: ["string", "null"], description: "Why it failed"}
-          },
-          required: ["state"]
+          required: ["account", "then"]
         }
       },
       %{
         name: "sign_out",
         description:
-          "Stop reading an account: its session is deleted here. Messenger itself isn't told, so the user signs that browser out in Facebook's settings if they want it gone there too.",
+          "Stop reading an account: it's no longer one here. Its Chrome profile stays, with whatever else is signed in on it, so the user signs Messenger out in it, or removes the profile in Chrome Profiles, if they want it gone.",
         inputs: %{
           type: "object",
           required: ["account"],
@@ -295,89 +228,176 @@ defmodule Messenger do
   @impl true
   def call("accounts", _inputs, call), do: %{accounts: accounts(call)}
 
-  def call("account", %{"account" => account}, call),
-    do: %{account: Enum.find(accounts(call), &(&1.account == account))}
+  def call("chats", inputs, call) do
+    browse(call, inputs, fn session ->
+      %{"chats" => chats} = page(call, session, "chats", %{"unread" => inputs["unread"] == true})
+      %{chats: chats}
+    end)
+  end
 
-  def call("devices", _inputs, call),
-    do: %{devices: Enum.map(OneCore.Service.servers(call, Browser), &OneCore.Service.name/1)}
+  def call("read", %{"chat" => chat}, _call) when chat in [nil, ""], do: raise("which chat?")
 
-  def call("chats", inputs, call), do: browse(call, inputs, %{"do" => "chats", "unread" => inputs["unread"] == true})
-  def call("read", inputs, call), do: browse(call, inputs, %{"do" => "read", "chat" => inputs["chat"]})
-  def call("search", inputs, call), do: browse(call, inputs, %{"do" => "search", "query" => inputs["query"]})
+  def call("read", inputs, call) do
+    browse(call, inputs, fn session ->
+      chat = opened(call, session, inputs["chat"])
+      %{"messages" => messages} = page(call, session, "messages")
+      read = %{chat: chat["chat"], messages: messages}
 
-  def call("send", inputs, call),
-    do: browse(call, inputs, %{"do" => "send", "chat" => inputs["chat"], "text" => inputs["text"]})
+      # Opening a chat marks it read: one that was unread is marked unread again, on the list.
+      read =
+        if chat["unread"] do
+          try do
+            navigate(call, session)
+            page(call, session, "markUnread", %{"chat" => chat["chat"]})
+            Map.put(read, :unread_again, true)
+          rescue
+            error -> Map.merge(read, %{unread_again: false, why: "Couldn't mark it unread again: " <> first_line(Exception.message(error))})
+          end
+        else
+          read
+        end
+
+      if messages == [], do: raise("no messages showed in #{chat["chat"]}#{if read[:why], do: ". " <> read[:why]}")
+      read
+    end)
+  end
+
+  def call("search", %{"query" => query}, _call) when query in [nil, ""], do: raise("what to search for?")
+
+  def call("search", %{"query" => query} = inputs, call) do
+    browse(call, inputs, fn session ->
+      page(call, session, "chats", %{})
+      type(call, session, @search, query)
+      tagged = page(call, session, "tag", %{"label" => "Search messages for #{query}"})
+      if tagged["none"], do: raise("Messenger's search didn't show its results")
+      chrome(call, "click", %{"session" => session, "target" => @picked})
+      page(call, session, "matches")
+    end)
+  end
+
+  def call("send", %{"chat" => chat, "text" => text}, _call) when chat in [nil, ""] or text in [nil, ""],
+    do: raise("chat and text are required")
+
+  # Sends to a recent chat, or else to the one person Messenger suggests whose name is exactly `chat`. Anything less
+  # certain is refused, so a message never goes to the wrong person.
+  def call("send", %{"chat" => chat, "text" => text} = inputs, call) do
+    browse(call, inputs, fn session ->
+      found = page(call, session, "find", %{"chat" => chat})
+
+      name =
+        case found do
+          %{"chat" => name} ->
+            chrome(call, "click", %{"session" => session, "target" => @opened})
+            name
+
+          %{"refused" => why} ->
+            raise why
+
+          %{"none" => _} ->
+            type(call, session, @search, chat)
+            chrome(call, "wait_for", %{"session" => session, "time" => 0.5})
+
+            case page(call, session, "tag", %{"label" => String.trim(chat), "exact" => true}) do
+              %{"done" => true} ->
+                chrome(call, "click", %{"session" => session, "target" => @picked})
+                String.trim(chat)
+
+              %{"refused" => why} ->
+                raise why
+
+              %{"none" => true} ->
+                raise "no chat or person called exactly #{inspect(chat)}: messenger_chats lists recent chats; anyone else by the name Messenger shows for them"
+            end
+        end
+
+      chrome(call, "click", %{"session" => session, "target" => @write})
+      chrome(call, "type", %{"session" => session, "target" => @write, "text" => text, "slowly" => true, "submit" => true})
+      sent!(call, session, name, text)
+      %{to: name}
+    end)
+  end
 
   def call("sign_in", inputs, call) do
     account =
       case String.trim(inputs["account"] || "") do
-        "" ->
-          transaction(
-            call,
-            &(List.first(query(&1, "select name from accounts where signed_out = 0 order by rowid")) || %{"name" => "Personal"})
-          )["name"]
-
-        name ->
-          name
+        "" -> transaction(call, &(List.first(query(&1, "select name from accounts order by rowid")) || %{"name" => "Personal"}))["name"]
+        name -> name
       end
 
-    server = device(call, inputs["device"])
-    response = OneCore.Service.call(call, Browser, :sign_in, [call.subject, account], server)
-    if response["error"], do: raise(response["error"])
+    profiles = Call.tool(call, "chrome-profiles", "list", %{})["profiles"]
+    if not Enum.any?(profiles, &(&1["profile"] == account)), do: Call.tool(call, "chrome-profiles", "create", %{"name" => account})
+    updating = Call.tool(call, "chrome-profiles", "update", %{"profile" => account, "url" => @home})
 
-    %{account: account, device: OneCore.Service.name(server)}
-  end
+    # It needs signing in until their chats show, as a read finds.
+    transaction(call, fn db ->
+      query(
+        db,
+        "insert into accounts (name, why, at) values (?, ?, ?) on conflict (name) do update set why = excluded.why",
+        [account, "Not signed in yet: sign in in its window, then tap Save", System.os_time(:second)]
+      )
+    end)
 
-  def call("signing_in", %{"account" => account} = inputs, call) do
-    OneCore.Service.call(call, Browser, :signing_in, [call.subject, account], device(call, inputs["device"]))
+    %{account: account, then: updating["then"]}
   end
 
   def call("sign_out", %{"account" => want}, call) do
     account = transaction(call, &account!(&1, want))
+    transaction(call, &query(&1, "delete from accounts where name = ?", [account]))
 
-    # Signed out first, so no machine opens it again and no stale owner keeps anything, then each browser
-    # open is closed and what was kept for it deleted.
-    transaction(call, &query(&1, "update accounts set signed_out = 1, server = null where name = ?", [account]))
-
-    for server <- OneCore.Service.servers(call, Browser) do
-      try do
-        OneCore.Service.call(call, Browser, :close, [account], server)
-      rescue
-        _ -> :not_up
-      end
+    try do
+      Call.tool(call, "chrome", "close", %{"session" => session(account)})
+    rescue
+      _ -> :not_open
     end
 
-    OneCore.Call.app(call, "vault").remove(call, item(account))
-    OneCore.Artifact.remove(call.own, "sessions/#{account}")
     %{account: account}
   end
 
-  defp accounts(call) do
-    for a <- transaction(call, &query(&1, "select * from accounts where signed_out = 0 order by rowid")) do
-      if a["why"],
-        do: %{account: a["name"], ok: false, why: a["why"]},
-        else: %{account: a["name"], ok: true}
+  # It's sent once the chat list says so.
+  defp sent!(call, session, name, text, tries \\ 20)
+  defp sent!(_call, _session, name, _text, 0), do: raise("typed the message to #{name}, but it didn't show as sent")
+
+  defp sent!(call, session, name, text, tries) do
+    words = &(&1 |> String.split() |> Enum.join(" "))
+    navigate(call, session)
+    %{"chats" => chats} = page(call, session, "chats", %{})
+
+    if Enum.any?(chats, &(&1["chat"] == name and words.(&1["last"]) == "You: " <> words.(text))) do
+      :sent
+    else
+      chrome(call, "wait_for", %{"session" => session, "time" => 0.5})
+      sent!(call, session, name, text, tries - 1)
     end
   end
 
-  # Runs a command of the browser's on an account. One that Messenger signed out is kept as needing signing in, and
-  # the call fails saying so.
-  defp browse(call, inputs, command) do
-    {account, owner} =
-      transaction(call, fn db ->
-        account = account!(db, inputs["account"])
-        {account, hd(query(db, "select server, epoch from accounts where name = ?", [account]))}
-      end)
+  defp accounts(call) do
+    for a <- transaction(call, &query(&1, "select * from accounts order by rowid")) do
+      if a["why"], do: %{account: a["name"], ok: false, why: a["why"]}, else: %{account: a["name"], ok: true}
+    end
+  end
 
-    case run(call, [owner["server"] | running!(call) -- [owner["server"]]], [call.subject, account, command, owner["epoch"]]) do
-      %{"ok" => response} ->
-        back = transaction(call, &query(&1, "update accounts set why = null where name = ? and why is not null returning name", [account]))
-        if back != [], do: OneCore.Call.app(call, "vault").state(call, item(account), :ready)
-        response
+  # Runs `run` with the account's browser, open on its profile at messenger.com. One that Messenger signed out is kept
+  # as needing signing in, its person is told, and the call fails saying so.
+  defp browse(call, inputs, run) do
+    account = transaction(call, &account!(&1, inputs["account"]))
+    session = session(account)
 
-      # Messenger signed it out: no messages are read or sent until its person signs in again, so its item says so
-      # in the Vault, with Sign In, and they're notified, once.
-      %{"code" => "signed_out", "error" => why} ->
+    Call.tool(call, "chrome-profiles", "open", %{
+      "profile" => account,
+      "session" => session,
+      "description" => "Reading Messenger",
+      "url" => @home,
+      "save" => false
+    })
+
+    navigate(call, session)
+
+    try do
+      answer = run.(session)
+      transaction(call, &query(&1, "update accounts set why = null where name = ?", [account]))
+      answer
+    catch
+      :signed_out ->
         newly =
           transaction(
             call,
@@ -385,123 +405,67 @@ defmodule Messenger do
           )
 
         if newly != [] do
-          OneCore.Call.app(call, "vault").state(call, item(account), :needs_action, "Messenger signed it out", %{
-            label: "Sign In",
-            tool: "account",
-            inputs: %{account: account}
-          })
-
-          OneCore.Call.tool(call, "notifications", "send", %{
+          Call.tool(call, "notifications", "send", %{
             "title" => "Messenger signed #{account} out",
-            "text" => "Its messages stop until you sign in again, in Vault.",
+            "text" => "Its messages stop until you sign in again: ask your AI to sign Messenger in.",
             "app" => "vault"
           })
         end
 
+        raise "Messenger isn't signed in on #{account}: messenger_sign_in signs it in again"
+    end
+  end
+
+  # The recent chat `want` names, opened, or the reason it can't be.
+  defp opened(call, session, want) do
+    case page(call, session, "find", %{"chat" => want}) do
+      %{"chat" => _} = chat ->
+        chrome(call, "click", %{"session" => session, "target" => @opened})
+        chat
+
+      %{"refused" => why} ->
         raise why
 
-      %{"error" => why} ->
-        raise why
+      %{"none" => chats} ->
+        raise "no recent chat called #{inspect(want)}; recent chats: #{Enum.join(chats, "; ")}"
     end
   end
 
-  # Runs a command on the first of `servers` that answers: the account's own machine first, and another only where it
-  # doesn't, which then opens it as its own.
-  defp run(call, [nil | servers], arguments), do: run(call, servers, arguments)
-  defp run(call, [server], arguments), do: OneCore.Service.call(call, Browser, :run, arguments, server)
+  # Runs one of `server/page.js`'s functions in the page, and gives what it read. A page that asks to sign in throws
+  # :signed_out, which `browse` answers.
+  defp page(call, session, name, arg \\ %{}) do
+    script = OneCore.App.file(__MODULE__, "server/page.js")
+    function = "async () => (#{script})[#{JSON.encode!(name)}](#{JSON.encode!(arg)})"
+    %{"text" => text} = chrome(call, "evaluate", %{"session" => session, "function" => function})
 
-  defp run(call, [server | servers], arguments) do
-    OneCore.Service.call(call, Browser, :run, arguments, server)
-  rescue
-    _not_answering -> run(call, servers, arguments)
-  end
+    case Regex.run(~r/### Result\n(.*?)\n### Ran Playwright code/s, text) do
+      [_, json] ->
+        case JSON.decode!(json) do
+          %{"signed_out" => true} -> throw(:signed_out)
+          answer -> answer
+        end
 
-  @doc false
-  # Something about signing in changed: every app watching is told. For `Messenger.Browser`.
-  def changed(call), do: OneCore.Call.changed(call)
-
-  @doc false
-  # Opens `account`'s browser on `server`, which makes it that machine's: its `epoch` goes up, and it's given with the
-  # session to open from, nil where there's none. For `Messenger.Browser`.
-  def claim(call, account, server) do
-    claimed =
-      transaction(
-        call,
-        &query(&1, "update accounts set server = ?, epoch = epoch + 1 where name = ? and signed_out = 0 returning epoch", [server, account])
-      )
-
-    case claimed do
-      [] -> raise "Messenger isn't signed in as #{account}: messenger_sign_in signs it in"
-      [%{"epoch" => epoch}] -> %{epoch: epoch, session: session(call, account)}
+      nil ->
+        raise first_line(text |> String.split("### Error\n") |> List.last())
     end
   end
 
-  # An account's session, to open its browser from, or nil when there's none.
-  defp session(call, account) do
-    key = Base.decode64!(OneCore.Call.app(call, "vault").value(call, item(account), "key"))
+  defp type(call, session, target, text),
+    do: chrome(call, "type", %{"session" => session, "target" => target, "text" => text})
 
-    case OneCore.Artifact.read(call.own, "sessions/#{account}") do
-      {:ok, blob, _tag} ->
-        {_epoch, <<iv::binary-12, tag::binary-16, sealed::binary>>} = Browser.Rules.kept(blob)
-        :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, sealed, account, tag, false)
-        |> then(&if(&1 == :error, do: nil, else: &1))
+  defp navigate(call, session), do: chrome(call, "navigate", %{"session" => session, "url" => @home})
+  defp chrome(call, tool, inputs), do: Call.tool(call, "chrome", tool, inputs)
 
-      :absent ->
-        nil
-    end
-  end
+  defp first_line(text), do: text |> String.trim() |> String.split("\n") |> hd()
 
-  @doc false
-  # Keeps an account's session, encrypted under its key in the Vault, while its browser on `server` is still the one
-  # opened at `epoch`: false where it isn't, or a later opening kept one, and the session kept is left as it is where it's
-  # newer. Signing in makes the account `server`'s, with a new key, and is kept whatever was. For `Messenger.Browser`.
-  def store_session(call, account, server, nil, data) do
-    vault = OneCore.Call.app(call, "vault")
-    epoch = transaction(call, &((query(&1, "select epoch from accounts where name = ?", [account]) |> Enum.map(fn a -> a["epoch"] end) |> Enum.max(fn -> 0 end)) + 1))
-    key = :crypto.strong_rand_bytes(32)
-    vault.keep(call, item(account), %{"key" => Base.encode64(key)})
-    seal(call, account, key, epoch, data)
-
-    signed_in =
-      transaction(call, fn db ->
-        query(
-          db,
-          "insert into accounts (name, at, server, epoch) values (?, ?, ?, ?) on conflict (name) do update set why = null, signed_out = 0, at = excluded.at, server = excluded.server, epoch = excluded.epoch where accounts.epoch = excluded.epoch - 1 returning epoch",
-          [account, System.os_time(:second), server, epoch]
-        )
-      end)
-
-    if signed_in == [], do: raise("#{account} was opened elsewhere as it was signed in here: sign in again")
-    vault.state(call, item(account), :ready)
-    true
-  end
-
-  def store_session(call, account, server, epoch, data) do
-    owner =
-      transaction(
-        call,
-        &query(&1, "select 1 from accounts where name = ? and server = ? and epoch = ? and signed_out = 0", [account, server, epoch])
-      )
-
-    owner != [] and seal(call, account, Base.decode64!(OneCore.Call.app(call, "vault").value(call, item(account), "key")), epoch, data)
-  end
-
-  # The session encrypted, written where what's kept isn't as new (`Messenger.Browser.Rules.stays?/2`): false where a
-  # later opening of it kept one, so this one isn't its browser now.
-  defp seal(call, account, key, epoch, data) do
-    iv = :crypto.strong_rand_bytes(12)
-    {sealed, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, data, account, true)
-    blob = Browser.Rules.blob(epoch, iv <> tag <> sealed)
-    kept = OneCore.Artifact.update(call.own, "sessions/#{account}", &if(&1 && Browser.Rules.stays?(&1, blob), do: &1, else: blob))
-    elem(Browser.Rules.kept(kept), 0) == epoch
-  end
+  defp session(account), do: "messenger-" <> (account |> String.downcase() |> String.replace(~r/[^a-z0-9]+/, "-") |> String.trim("-"))
 
   defp account!(db, want) do
-    names = for %{"name" => n} <- query(db, "select name from accounts where signed_out = 0 order by rowid"), do: n
+    names = for %{"name" => n} <- query(db, "select name from accounts order by rowid"), do: n
 
     cond do
       names == [] ->
-        raise "Messenger isn't signed in yet: messenger_sign_in opens a window to sign in at"
+        raise "Messenger isn't signed in yet: messenger_sign_in opens a browser to sign in at"
 
       want in [nil, ""] ->
         hd(names)
@@ -512,31 +476,8 @@ defmodule Messenger do
     end
   end
 
-  # The servers that run the browser. A command goes to this one if it does, else the first that's up.
-  defp running!(call) do
-    with [] <- OneCore.Service.servers(call, Browser),
-         do:
-           raise(
-             "Messenger's browser isn't on any of your devices yet: install_service --app messenger --service Messenger.Browser runs it on one."
-           )
-  end
-
-  defp device(call, name) do
-    servers = running!(call)
-
-    if name in [nil, ""],
-      do: hd(servers),
-      else:
-        Enum.find(servers, &(String.downcase(OneCore.Service.name(&1) || "") == String.downcase(name))) ||
-          raise(
-            "No device called #{name} runs Messenger's browser. It's on #{Enum.map_join(servers, ", ", &OneCore.Service.name/1)}."
-          )
-  end
-
-  defp item(account), do: "Messenger #{account}"
-
   defp transaction(call, fun) do
-    database = OneCore.Call.app(call, "database")
+    database = Call.app(call, "database")
     database.transaction(call, @schema, &fun.({database, &1}))
   end
 
