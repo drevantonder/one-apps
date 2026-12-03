@@ -2,11 +2,10 @@ defmodule AgentsMd do
   @moduledoc """
   AGENTS.md: the AGENTS.md and skills every agent tool on every device gets. They're rows of `records` in the
   database of whoever the app is added for, oldest first, each a revision; the newest of each says what's
-  current. Its service, `AgentsMd.Writer`, on each device it's installed on, writes them where each agent tool there
-  reads them.
+  current. Each device writes them where its agent tools read them (`core/client/src/agent_files.rs`): the One App
+  on a computer, and `one serve run` on a headless server, ask `files` every minute.
   """
   @behaviour OneCore.App
-  alias AgentsMd.Writer
 
   @schema [
     "create table records (n integer primary key, kind text not null, data text not null, time integer not null, by text)"
@@ -202,19 +201,7 @@ defmodule AgentsMd do
   @impl true
   def call(tool, inputs, call) do
     database = OneCore.Call.app(call, "database")
-    result = database.transaction(call, @schema, &run(tool, inputs, call, {database, &1}))
-    if tool in ["set", "skill_set", "skill_remove", "restore"], do: tell_devices(call)
-    result
-  end
-
-  @doc """
-  AGENTS.md and every skill's files, as the service writes them: `%{"text" => text, "skills" => %{name => files},
-  "revisions" => texts}`, each skill's files by their paths, and every text AGENTS.md has had.
-  """
-  def files(call) do
-    database = OneCore.Call.app(call, "database")
-
-    database.transaction(call, @schema, fn db -> current(records({database, db})) end)
+    database.transaction(call, @schema, &run(tool, inputs, call, {database, &1}))
   end
 
   defp current(records) do
@@ -223,8 +210,8 @@ defmodule AgentsMd do
     %{"text" => text, "skills" => skills, "revisions" => revisions}
   end
 
-  @doc "Whether a skill's file's path leads out of its folder."
-  def outside?(path) do
+  # Whether a skill's file's path leads out of its folder.
+  defp outside?(path) do
     String.starts_with?(path, "/") or String.contains?(path, "\\") or
       Enum.any?(String.split(path, "/"), &(&1 in ["", ".", ".."]))
   end
@@ -281,18 +268,6 @@ defmodule AgentsMd do
 
       _ ->
         raise "#{id} isn't a revision of AGENTS.md or a skill"
-    end
-  end
-
-  # Every device that writes them writes them again now, rather than within the minute. One that isn't up writes
-  # them as it starts again.
-  defp tell_devices(call) do
-    for server <- OneCore.Service.servers(call, Writer) do
-      try do
-        OneCore.Service.call(call, Writer, :write, [], server)
-      rescue
-        _not_up -> :written_as_it_starts
-      end
     end
   end
 

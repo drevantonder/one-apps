@@ -15,7 +15,6 @@ agent tool's skills folder: `skills` lists them, `skill` reads one, `skill_set` 
 back. Check with the person before `set`, `skill_remove` and `restore`, which change every agent's instructions at
 once.
 
-A device gets them once AGENTS.md's service is installed there: `install_service --app agents-md --service
-AgentsMd.Writer --server <key>`. It writes them as it starts, when they change, and every minute, into the home
-folder of the user that device's server runs as, and they're whoever's that server is for. A file edited on
-the device is left as it is.
+A device gets them without installing anything: the One App on a computer, and `one serve run` on a headless server,
+ask for them every minute and write them into the home folder of the user it runs as. A file edited on the device is
+left as it is.
