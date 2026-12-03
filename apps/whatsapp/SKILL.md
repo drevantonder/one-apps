@@ -23,6 +23,7 @@ devices. `accounts` lists them; the other tools take `account`, the first by def
   WhatsApp (`devices` lists them) without linking again, even when the one it's on is off. `sign_out` unlinks one
   and deletes its messages: only when the user asks.
 
-A device runs WhatsApp once its service is installed there: `install_service --app whatsapp --service
-WhatsApp.Link --server <key>`. It needs Go to build the link. The link's session is kept encrypted under a key in
-the user's Vault, so a server must be chosen to open their Vault (`vault_grant`) before a phone can be linked.
+A server runs WhatsApp once its service is installed there: `install_service --app whatsapp --service
+WhatsApp.Link --server <key>`. It builds the link with Go 1.26 or newer (Ubuntu's `golang-go`), so a server that's
+always on is the place for it. The link's session is kept encrypted under a key in the user's Vault, so only a server
+that opens their Vault (Sign In & Security says which) holds a link.
