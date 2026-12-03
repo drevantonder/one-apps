@@ -28,9 +28,9 @@ defmodule AgentMemory do
   @impl true
   def icon, do: "client/icon.svg"
 
-  # Its data is the memory of whoever it's installed for: the network's is every agent's in it, and one installed for a person is theirs alone.
+  # Its data is the network's: its memory is every agent's in it.
   @impl true
-  def own, do: :installed
+  def own, do: :network
 
   @impl true
   def requires, do: %{"core" => ">= 0.34.593", "database" => "to keep your memory"}
