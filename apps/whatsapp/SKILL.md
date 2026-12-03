@@ -24,6 +24,6 @@ devices. `accounts` lists them; the other tools take `account`, the first by def
   and deletes its messages: only when the user asks.
 
 A server runs WhatsApp once its service is installed there: `install_service --app whatsapp --service
-WhatsApp.Link --server <key>`. It builds the link with Go 1.26 or newer (Ubuntu's `golang-go`), so a server that's
+WhatsApp.Link --server <key>`. The link runs in the app's container, which needs Podman there, so a server that's
 always on is the place for it. The link's session is kept encrypted under a key in the user's Vault, so only a server
 that opens their Vault (Sign In & Security says which) holds a link.

@@ -1,7 +1,10 @@
 defmodule WhatsApp.Link do
   @moduledoc """
-  Holds WhatsApp links on its machine: each is the program `server/bridge/`, built here with Go, linked to one account
-  as WhatsApp Desktop is linked, and run for whoever linked it. The program keeps the link's session in memory only;
+  Holds WhatsApp links on its machine: each is a link of the program `server/bridge/`, which runs in the app's
+  container (`OneCore.Container`), linked to one account as WhatsApp Desktop is linked, and run for whoever linked it:
+  a request to the program that stays open for as long as the link runs, and answers with what it hears. The
+  container is started as a link starts, and again every minute while one runs here, so it stops only once none does.
+  The program keeps the link's session in memory only;
   what it sends out is handed to the app, which keeps it encrypted (`WhatsApp.store_session/6`), and a link started
   again, here or on another machine, carries on from it. What the program hears, messages and chats, goes to the app's
   database as it comes (`WhatsApp.handle_event/3`), so reading needs no machine but a server.
@@ -36,8 +39,8 @@ defmodule WhatsApp.Link do
 
   @impl OneCore.Service
   def needs do
-    "Go 1.26 or newer, to build the program that links WhatsApp, and the internet, to reach WhatsApp " <>
-      "(web.whatsapp.com, *.whatsapp.net) and to fetch the program's libraries the first time."
+    "Podman, to run the app's container with the program that links WhatsApp, and the internet, to reach WhatsApp " <>
+      "(web.whatsapp.com, *.whatsapp.net)."
   end
 
   @doc "Starts linking a phone for `who`: the QR code to scan, and given `phone`, the code to type instead."
@@ -74,70 +77,54 @@ defmodule WhatsApp.Link do
 
   @impl GenServer
   def init(_) do
-    if System.find_executable("go") == nil, do: raise("This machine has no Go to build the WhatsApp link with")
-    {:ok, %{program: nil, ports: %{}, accounts: %{}, pairing: nil, restarting: %{}, request_id: 0, look: nil}, {:continue, :build}}
+    # Linking a phone under way in the service this one replaces is over: a screen showing it asks again.
+    {:ok, %{ports: %{}, accounts: %{}, pairing: nil, restarting: %{}, request_id: 0, look: nil}, {:continue, :look}}
   end
 
-  # A newer version takes over what this one holds (`OneCore.Apps.Process`). One started by a version that didn't look
-  # which links are its every minute starts again instead, as stopping does: its links start again here, from what's
-  # kept, as it first looks.
+  # A newer version takes over what this one holds (`OneCore.Apps.Process`). One that ran its links as programs of its
+  # own, not in the container, starts again instead, as stopping does: its links start again here, from what's kept,
+  # as it first looks.
   @impl GenServer
   def code_change(_old, state, _extra) do
-    if Map.has_key?(state, :look),
-      do: {:ok, %{state | ports: Map.new(state.ports, fn {port, link} -> {port, epoch(link)} end)}},
-      else: {:error, "started by a version that didn't look which links are its"}
+    if Map.has_key?(state, :program),
+      do: {:error, "started by a version that ran its links as programs of its own"},
+      else: {:ok, state}
   end
 
-  # A link a version before kept called its epoch `gen`: it's moved to the name this version reads.
-  defp epoch(%{gen: epoch} = link), do: link |> Map.delete(:gen) |> Map.put(:epoch, epoch)
-  defp epoch(link), do: link
-
   @impl GenServer
-  def handle_continue(:build, state) do
-    # Linking a phone under way in the service this one replaces is over: a screen showing it asks again.
+  def handle_continue(:look, state) do
     for who <- OneCore.Service.acts_for(), do: tell(who)
     send(self(), :look)
-    {:noreply, %{state | program: build(OneCore.Service.folder(self(), "server/bridge"))}}
+    {:noreply, state}
   end
 
-  # Built under another name and then renamed, so a program that's there is a whole one.
-  defp build(folder) do
-    built = Path.join(folder, "whatsapp-link")
-
-    if not File.exists?(built) do
-      case System.cmd("go", ["build", "-o", built <> ".building", "."], cd: folder, stderr_to_stdout: true) do
-        {_, 0} -> File.rename!(built <> ".building", built)
-        {output, _} -> raise "The WhatsApp link didn't build:\n" <> output
-      end
-    end
-
-    built
-  end
-
+  # Each minute, the container is started again while a link runs here, so it isn't stopped as idle.
   @impl GenServer
   def handle_info(:look, state) do
+    service = self()
+    if state.ports != %{}, do: Task.start(fn -> container!(service) end)
     {:noreply, reconcile(%{state | look: Process.send_after(self(), :look, @again)})}
   end
 
   def handle_info(:reconcile, state), do: {:noreply, reconcile(state)}
 
-  def handle_info({port, {:data, {:noeol, part}}}, state) when is_map_key(state.ports, port) do
-    {:noreply, update_in(state.ports[port].buffer, &(&1 <> part))}
+  # The program's first line names the link, which commands then go to: those asked before it came go now.
+  def handle_info({port, {:line, %{"event" => "link", "id" => id}}}, state) when is_map_key(state.ports, port) do
+    {pending, state} = get_and_update_in(state.ports[port], &{&1.pending, %{&1 | id: id, pending: []}})
+    for command <- Enum.reverse(pending), do: post(Map.put(state.ports[port], :port, port), command)
+    {:noreply, state}
   end
 
-  def handle_info({port, {:data, {:eol, part}}}, state) when is_map_key(state.ports, port) do
-    line = state.ports[port].buffer <> part
-    state = put_in(state.ports[port].buffer, "")
-    {:noreply, handle_event(state, port, JSON.decode!(line))}
-  end
+  def handle_info({port, {:line, line}}, state) when is_map_key(state.ports, port),
+    do: {:noreply, handle_event(state, port, line)}
 
-  # A program that stopped by itself: linking a phone has failed, or a linked account starts again in a moment, on
-  # its own. Every other link carries on.
-  def handle_info({port, {:exit_status, status}}, state) when is_map_key(state.ports, port) do
+  # A link whose request ended by itself (its program or container stopped): linking a phone has failed, or a linked
+  # account starts again in a moment, on its own. Every other link carries on.
+  def handle_info({port, {:ended, why}}, state) when is_map_key(state.ports, port) do
     link = state.ports[port]
-    why = "Its program stopped, with status #{status}."
+    why = "Its program stopped: #{why}"
     pairing = pairing?(state, port)
-    state = close(state, port, :exited)
+    state = close(state, port, :ended)
 
     cond do
       pairing ->
@@ -157,8 +144,12 @@ defmodule WhatsApp.Link do
   @impl GenServer
   def handle_call({:sign_in, who, phone}, from, state) do
     state = if state.pairing && state.pairing.port, do: close(state, state.pairing.port), else: state
-    state = open(state, who, nil, nil, "")
-    {:noreply, ask(state, state.pairing.port, %{do: "pair", phone: phone || ""}, from)}
+    try do
+      state = open(state, who, nil, nil, "")
+      {:noreply, ask(state, state.pairing.port, %{do: "pair", phone: phone || ""}, from)}
+    rescue
+      error -> {:reply, {:error, "WhatsApp's link didn't start: #{Exception.message(error)}"}, state}
+    end
   end
 
   def handle_call({:pairing, who}, _from, %{pairing: %{who: who} = pairing} = state),
@@ -243,11 +234,37 @@ defmodule WhatsApp.Link do
     put_in(state.restarting[link.account], %{who: link.who, why: why})
   end
 
-  # Starts a link's program, with the session to carry on from: a new link's is empty, and linking a phone starts.
+  # Starts a link in the program, with the session to carry on from: a new link's is empty, and linking a phone
+  # starts. The request that runs it is a process of its own, linked to this one, so it ends with it, and the link with
+  # it; it tells this what the program says, a line at a time, and once it ends.
   defp open(state, who, account, epoch, session) do
-    port = Port.open({:spawn_executable, state.program}, [:binary, :exit_status, line: 1_048_576])
-    Port.command(port, JSON.encode!(%{session: session || ""}) <> "\n")
-    link = %{who: who, account: account, epoch: epoch, times: 0, buffer: "", waiting: %{}, state: "connecting"}
+    service = self()
+    url = container!(service)
+    port = make_ref()
+
+    pid =
+      spawn_link(fn ->
+        why =
+          try do
+            lines = fn {:data, data}, {request, response} ->
+              {complete, rest} = lines(Req.Response.get_private(response, :rest, "") <> data)
+              for line <- complete, do: send(service, {port, {:line, JSON.decode!(line)}})
+              {:cont, {request, Req.Response.put_private(response, :rest, rest)}}
+            end
+
+            case Req.post(url <> "/links", json: %{session: session || ""}, into: lines, receive_timeout: :infinity, retry: false) do
+              {:ok, %{status: 200}} -> "its request ended"
+              {:ok, %{status: status}} -> "it answered #{status}"
+              {:error, error} -> Exception.message(error)
+            end
+          rescue
+            error -> Exception.message(error)
+          end
+
+        send(service, {port, {:ended, why}})
+      end)
+
+    link = %{who: who, account: account, epoch: epoch, times: 0, id: nil, pending: [], url: url, pid: pid, waiting: %{}, state: "connecting"}
     state = put_in(state.ports[port], link)
 
     if account do
@@ -259,10 +276,10 @@ defmodule WhatsApp.Link do
     end
   end
 
-  # Stops a link's program, unless it has stopped by itself (`:exited`). Linking a phone that's still under way keeps
-  # its state, as what stopped it says what that is.
+  # Stops a link, ending its request, unless it has ended by itself (`:ended`). Linking a phone that's still under way
+  # keeps its state, as what stopped it says what that is.
   defp close(state, port, how \\ :close) do
-    if how == :close, do: Port.close(port)
+    if how == :close, do: stop(state.ports[port].pid)
     {link, ports} = Map.pop(state.ports, port)
     for {_id, from} <- link.waiting, do: reply(from, {:error, "The link stopped"})
     pairing = if state.pairing && state.pairing.port == port, do: %{state.pairing | port: nil}, else: state.pairing
@@ -289,12 +306,45 @@ defmodule WhatsApp.Link do
     Task.start(fn -> OneCore.Service.app(service, who, :changed) end)
   end
 
+  # Asks the link `command`, whose answer comes back as a line with its `id`, as what the program hears does.
   defp ask(state, port, command, from) do
     id = state.request_id + 1
-    Port.command(port, JSON.encode!(Map.put(command, :id, id)) <> "\n")
+    command = Map.put(command, :id, id)
+    link = state.ports[port]
+    if link.id, do: post(Map.put(link, :port, port), command)
+    state = if link.id, do: state, else: update_in(state.ports[port].pending, &[command | &1])
     state = put_in(state.ports[port].waiting[id], from)
     %{state | request_id: id}
   end
+
+  defp post(%{port: port} = link, %{id: id} = command) do
+    service = self()
+
+    Task.start(fn ->
+      answer =
+        case Req.post("#{link.url}/links/#{link.id}", json: Map.delete(command, :id), retry: false, receive_timeout: 60_000) do
+          {:ok, %{status: 200, body: answer}} -> answer
+          {:ok, %{body: why}} -> %{"error" => String.trim(to_string(why))}
+          {:error, error} -> %{"error" => Exception.message(error)}
+        end
+
+      send(service, {port, {:line, Map.put(answer, "id", id)}})
+    end)
+  end
+
+  # Lines whole, and what's left of the last.
+  defp lines(text) do
+    [rest | complete] = Enum.reverse(String.split(text, "\n"))
+    {Enum.reverse(complete), rest}
+  end
+
+  # Ends a link's request, and so the link, as the program's input closing ended it.
+  defp stop(pid) do
+    Process.unlink(pid)
+    Process.exit(pid, :kill)
+  end
+
+  defp container!(service), do: OneCore.Container.start(service, "server/bridge")
 
   defp reply({:closing, nil, _then}, _response), do: :ok
   defp reply({:closing, from, _then}, response), do: GenServer.reply(from, response)

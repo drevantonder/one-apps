@@ -79,7 +79,7 @@ defmodule WhatsApp do
   @impl true
   def requires do
     %{
-      "core" => ">= 0.34.593",
+      "core" => ">= 0.48.65",
       "database" => "to keep your messages",
       "vault" => "to keep your WhatsApp sign-in"
     }

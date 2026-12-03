@@ -7,7 +7,7 @@
 #
 #     ONE_APP=~/the-one-app mise exec -C ~/the-one-app -- "$PWD/apps/whatsapp/test/whatsapp.sh"
 #
-# ONE_APP is a checkout of the One App with its client built (`cargo build --release`). The machine needs Go.
+# ONE_APP is a checkout of the One App with its client built (`cargo build --release`). The machine needs Podman.
 source "${ONE_APP:?a checkout of the One App}/core/server/test/servers.sh"
 app=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -24,8 +24,9 @@ after() {
   "$@"
   timeout 120 grep -q -m1 -e "$pattern" <(tail -f -n +$((lines + 1)) "$log") || { echo "$log never said: $pattern"; exit 1; }
 }
-# The link's program on a server, which the fake answers to: SIGUSR1 is the phone scanning, SIGUSR2 a message.
-link() { pgrep -f "$folder/$1/services/.*/whatsapp-link$"; }
+# The link's container on a server, whose program the fake answers to: SIGUSR1 is the phone scanning, SIGUSR2 a
+# message, which Podman sends it (`podman kill --signal`).
+link() { podman ps --filter "label=one.server=${key[$1]}" --filter label=one.container --format '{{.Names}}'; }
 
 # The app as it's deployed, with the fake in the place of whatsmeow's client.
 mkdir "$folder/whatsapp"
@@ -46,7 +47,7 @@ phone() { ONE_HOME=$folder/phone "$one" "$@" 2>&1 | sed -e "s/${key[a]}/a/g" -e 
 phone encryption approve | head -c 200 && echo
 phone vault grant --servers "[\"${key[a]}\",\"${key[b]}\"]"
 
-say "WhatsApp's service on both: each builds the link's program with Go"
+say "WhatsApp's service on both, which runs the link's container on each"
 ask a whatsapp devices || true
 ask a install_service --app whatsapp --service WhatsApp.Link --server "${key[a]}" >/dev/null
 ask a install_service --app whatsapp --service WhatsApp.Link --server "${key[b]}" >/dev/null
@@ -57,7 +58,7 @@ say "Linking a phone on a: a QR code to scan, and the code to type for a number"
 ask a whatsapp sign_in --device a --phone "+61 400 000 001"
 ask a whatsapp pairing --device a | cut -c1-120
 echo "the phone scans it:"
-after a "WhatsApp: linked +61400000001" kill -USR1 "$(link a)"
+after a "WhatsApp: linked +61400000001" podman kill --signal USR1 "$(link a)"
 ask a whatsapp accounts
 ask a whatsapp status
 phone vault list | grep -o '"name":"WhatsApp[^"]*"'
@@ -72,7 +73,7 @@ ask b whatsapp search --query lunch --chat "+61 400 000 003"
 ask b whatsapp read --chat Lee || true
 
 say "A message arrives"
-after a "a message arrived from Kim" kill -USR2 "$(link a)"
+after a "a message arrived from Kim" podman kill --signal USR2 "$(link a)"
 ask a whatsapp accounts >/dev/null
 ask b whatsapp chats --limit 1
 
