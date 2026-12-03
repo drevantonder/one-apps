@@ -18,7 +18,6 @@ one machine.
 Read it before long or heavy work, and spend the pool it says. A window "in deficit" is being used faster than
 even; "Projected empty in 40 min" means it runs out before it resets.
 
-A machine's plans are read once its service is installed there: `install_service --app ai-usage --service
-AIUsage.Reader --server <key>`, on each machine its person signs in to Claude Code, Codex or OpenCode Go on. It
-reads those tools' own sign-ins where they keep them, and never renews one: a sign-in that ran out renews the next
-time its tool is used.
+A device's plans are read by the One App there (its desktop app, or `one serve run` on a headless machine) as it's asked,
+on each device its person signs in to Claude Code, Codex or OpenCode Go on. It reads those tools' own sign-ins where
+they keep them, and never renews one: a sign-in that ran out renews the next time its tool is used.

@@ -1,16 +1,16 @@
 defmodule AIUsage do
   @moduledoc """
-  AI Usage: every AI plan's limits, and whether the pace lasts to reset. Its service, `AIUsage.Reader`, reads the
-  plans signed in on each machine it's installed on; this asks every one of them, merges by account (the newest
-  read wins, wherever it was made), keeps the readings in its database for 30 days, and says in the providers' own
-  words how much is left and what the pace does: a deficit or a reserve against even use, what was expected by
-  now, and whether it lasts until the window resets.
+  AI Usage: every AI plan's limits, and whether the pace lasts to reset. The `one` on each of its person's devices
+  reads the plans signed in there, as a tool of the device's own (`ai-usage_read`, `core/client/src/ai_usage.rs`); this
+  asks every one of them, merges by account (the newest read wins, wherever it was made), keeps the readings in its
+  database for 30 days, and says in the providers' own words how much is left and what the pace does: a deficit or a
+  reserve against even use, what was expected by now, and whether it lasts until it resets.
 
   A reading is a row of `readings`, and each account's newest is found through the index on (provider, account,
   at), so finding them costs the same however many readings are kept.
   """
   @behaviour OneCore.App
-  alias AIUsage.Reader
+  alias OneCore.Devices
 
   # A reading this new is answered as it is; an older one is read again. Readings are kept this long.
   @fresh 5 * 60_000
@@ -39,7 +39,7 @@ defmodule AIUsage do
   def icon, do: "client/icon.svg"
 
   @impl true
-  def requires, do: %{"core" => ">= 0.34.593", "database" => "to keep your usage readings"}
+  def requires, do: %{"core" => ">= 0.38.5", "database" => "to keep your usage readings"}
 
   # Fresh readings every five minutes, so the pace has readings far enough apart to say when a window runs out: a
   # person's timer, set as they ask and find an account (`Database.timer/5`), repeats that for them.
@@ -171,44 +171,29 @@ defmodule AIUsage do
     %{at: now, problem: problem, providers: Enum.map(all, &json(&1, now))}
   end
 
-  # Every machine's reading, by its name: `%{answers: %{name => [reading] | %{"error" => why}}}`, or `%{problem:
+  # Every device's reading, by its name: `%{responses: %{name => [reading] | %{"error" => why}}}`, or `%{problem:
   # why}` when none could be asked.
   defp ask(call, device) do
-    servers = OneCore.Service.servers(call, Reader)
-
-    servers =
-      if device,
-        do: Enum.filter(servers, &(String.downcase(OneCore.Service.name(&1) || "") == String.downcase(device))),
-        else: servers
+    devices = Devices.mine(call, "ai-usage")
+    devices = if device, do: Enum.filter(devices, &(String.downcase(&1.name) == String.downcase(device))), else: devices
 
     cond do
-      servers == [] and device ->
-        %{problem: "no machine called #{device} reads your AI plans"}
+      devices == [] and device ->
+        %{problem: "no device called #{device} reads your AI plans"}
 
-      servers == [] ->
-        %{
-          problem:
-            "no machine reads your AI plans yet: install_service --app ai-usage --service AIUsage.Reader runs it on one"
-        }
+      devices == [] ->
+        %{problem: "no device of yours with the One App open reads your AI plans"}
 
       true ->
         responses =
-          servers
-          |> Task.async_stream(
-            fn server ->
-              try do
-                OneCore.Service.call(call, Reader, :usage, [], server)
-              rescue
-                error -> %{"error" => Exception.message(error)}
-              end
-            end,
-            timeout: 30_000,
-            on_timeout: :kill_task
-          )
-          |> Enum.zip(servers)
+          devices
+          |> Task.async_stream(&Devices.ask(&1.key, "ai-usage", "read", %{by: call.actor}), timeout: 30_000, on_timeout: :kill_task)
+          |> Enum.zip(devices)
           |> Map.new(fn
-            {{:ok, response}, server} -> {OneCore.Service.name(server) || server, response}
-            {{:exit, _}, server} -> {OneCore.Service.name(server) || server, %{"error" => "it didn't answer in time"}}
+            {{:ok, {:ok, %{"accounts" => accounts}}}, device} -> {device.name, accounts}
+            {{:ok, {:ok, %{"error" => why}}}, device} -> {device.name, %{"error" => why}}
+            {{:ok, {:error, why}}, device} -> {device.name, %{"error" => why}}
+            {{:exit, _}, device} -> {device.name, %{"error" => "it didn't answer in time"}}
           end)
 
         %{responses: responses}
