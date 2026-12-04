@@ -191,9 +191,13 @@ defmodule AIUsage do
         %{problem: "no device of yours with the One App open reads your AI plans"}
 
       true ->
+        # A device reads for a call its person signed, and for their timer only where they granted it
+        # (`client::signed`).
+        signed = (OneCore.Call.client(call) || %{})["signed"]
+
         responses =
           devices
-          |> Task.async_stream(&Devices.ask(&1.key, "ai-usage", "read", %{by: call.actor}), timeout: 30_000, on_timeout: :kill_task)
+          |> Task.async_stream(&Devices.ask(&1.key, "ai-usage", "read", %{by: call.actor}, signed), timeout: 30_000, on_timeout: :kill_task)
           |> Enum.zip(devices)
           |> Map.new(fn
             {{:ok, {:ok, %{"accounts" => accounts}}}, device} -> {device.name, accounts}

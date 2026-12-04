@@ -271,7 +271,7 @@ defmodule ServerLoad do
   end
 
   defp measure_one(call, device, had_prior) do
-    answer = Devices.ask(device.key, "load", "now", %{by: call.actor})
+    answer = Devices.ask(device.key, "load", "now", %{by: call.actor}, (OneCore.Call.client(call) || %{})["signed"])
     at = System.os_time(:millisecond)
     database = OneCore.Call.app(call, "database")
 
