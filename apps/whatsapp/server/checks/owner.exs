@@ -35,13 +35,27 @@ defmodule Database do
 end
 
 # The Vault: each call one step, as the Vault app's own database is asked.
+# Its keys are as the edge makes and uses them: `keep/3` makes one for `:random_key`, and `encrypt/5` uses it.
 defmodule Vault do
-  def value(_call, item, field) do
-    Explore.step("vault reads #{item}", {:read, {:vault, item}})
-    with [{_, fields}] <- :ets.lookup(:world, {:vault, item}), do: fields[field], else: (_ -> raise "no #{item} in the Vault")
+  def keep(_call, item, fields) do
+    Explore.step("vault keeps #{item}", {:write, {:vault, item}})
+    :ets.insert(:world, {{:vault, item}, Map.new(fields, fn {field, :random_key} -> {field, :crypto.strong_rand_bytes(32)} end)})
   end
 
-  def keep(_call, item, fields), do: Explore.step("vault keeps #{item}", {:write, {:vault, item}}) && :ets.insert(:world, {{:vault, item}, fields})
+  def encrypt(_call, item, field, data, aad) do
+    Explore.step("vault encrypts with #{item}", {:read, {:vault, item}})
+    key = with [{_, fields}] <- :ets.lookup(:world, {:vault, item}), do: fields[field], else: (_ -> raise "no #{item} in the Vault")
+    iv = :crypto.strong_rand_bytes(12)
+    {sealed, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, data, aad, true)
+    iv <> tag <> sealed
+  end
+
+  def decrypt(_call, item, field, <<iv::binary-12, tag::binary-16, sealed::binary>>, aad) do
+    Explore.step("vault decrypts with #{item}", {:read, {:vault, item}})
+    key = with [{_, fields}] <- :ets.lookup(:world, {:vault, item}), do: fields[field], else: (_ -> raise "no #{item} in the Vault")
+    with :error <- :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, sealed, aad, tag, false), do: raise("It doesn't open with #{field}.")
+  end
+
   def state(_call, item, _state, _why \\ nil, _action \\ nil), do: Explore.step("vault says #{item}'s state", {:write, {:vault, :state}})
   def remove(_call, item), do: Explore.step("vault removes #{item}", {:write, {:vault, item}}) && :ets.delete(:world, {:vault, item})
 end

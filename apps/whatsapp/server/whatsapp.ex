@@ -8,8 +8,8 @@ defmodule WhatsApp do
   - Messages and chats, as the link hears them, are rows of this app's database for whoever linked it, so
     reading and searching need no machine but a server.
   - The link's session, whatsmeow's own database, never touches a disk: its program sends it out, and it's kept
-    as the blob `sessions/<number>` of this app's own artifact, encrypted with AES-256-GCM under a key that is
-    the Vault item `WhatsApp +<number>`. Only a server chosen to open its person's Vault can start the link again.
+    as the blob `sessions/<number>` of this app's own artifact, encrypted with AES-256-GCM under a key of the
+    Vault item `WhatsApp +<number>`, which only the network's edge holds and uses (`Vault.encrypt/5`). Only a server chosen to open its person's Vault can start the link again.
   - Which machine holds each link is the row of `links`: a link is started only where that says, so it's never
     connected from two machines, and `move` changes it. Its `epoch`, a fencing token, goes up each time a machine
     starts it (`claim/3`) and as it moves, so a machine and an `epoch` are one start of it, and whatever a link does
@@ -79,7 +79,7 @@ defmodule WhatsApp do
   @impl true
   def requires do
     %{
-      "core" => ">= 0.48.65",
+      "core" => ">= 0.52.22",
       "database" => "to keep your messages",
       "vault" => "to keep your WhatsApp sign-in"
     }
@@ -640,23 +640,18 @@ defmodule WhatsApp do
     case claimed do
       [] -> nil
       [%{"epoch" => epoch}] ->
-        key = Base.decode64!(vault(call).value(call, item(account), "key"))
-        session = session(call, account, key)
-        seal(call, account, key, epoch, 0, session)
+        session = session(call, account)
+        seal(call, account, epoch, 0, session)
         %{epoch: epoch, session: session}
     end
   end
 
   # A link's session, as its program sent it out last, for it to carry on from.
-  defp session(call, account, key) do
+  defp session(call, account) do
     case OneCore.Artifact.read(call.own, "sessions/#{account}") do
       {:ok, blob, _tag} ->
-        {_epoch, _times, <<iv::binary-12, tag::binary-16, sealed::binary>>} = WhatsApp.Link.Rules.kept(blob)
-
-        case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, sealed, account, tag, false) do
-          :error -> raise "+#{account}'s session doesn't open with its key"
-          session -> Base.encode64(session)
-        end
+        {_epoch, _times, sealed} = WhatsApp.Link.Rules.kept(blob)
+        Base.encode64(vault(call).decrypt(call, item(account), "key", sealed, account))
 
       :absent ->
         raise "+#{account} has no session kept: link it again"
@@ -680,9 +675,8 @@ defmodule WhatsApp do
         end
       end)
 
-    key = :crypto.strong_rand_bytes(32)
-    vault.keep(call, item(account), %{"key" => Base.encode64(key)})
-    seal(call, account, key, epoch, 1, data)
+    vault.keep(call, item(account), %{"key" => :random_key})
+    seal(call, account, epoch, 1, data)
 
     linked =
       transaction(call, fn db ->
@@ -706,15 +700,14 @@ defmodule WhatsApp do
         &query(&1, "select 1 from links where account = ? and server = ? and epoch = ? and state is null", [account, server, epoch])
       )
 
-    owner != [] and seal(call, account, Base.decode64!(vault(call).value(call, item(account), "key")), epoch, times, data)
+    owner != [] and seal(call, account, epoch, times, data)
   end
 
   # The session encrypted, written where what's kept isn't as new (`WhatsApp.Link.Rules.stays?/2`): false where a later
   # start of it kept one, so this one isn't its link now.
-  defp seal(call, account, key, epoch, times, data) do
-    iv = :crypto.strong_rand_bytes(12)
-    {sealed, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, Base.decode64!(data), account, true)
-    blob = WhatsApp.Link.Rules.blob(epoch, times, iv <> tag <> sealed)
+  # Its key, which `store_session/6` had the Vault's edge make as the link was linked, is the edge's alone, which encrypts it.
+  defp seal(call, account, epoch, times, data) do
+    blob = WhatsApp.Link.Rules.blob(epoch, times, vault(call).encrypt(call, item(account), "key", Base.decode64!(data), account))
     kept = OneCore.Artifact.update(call.own, "sessions/#{account}", &if(&1 && WhatsApp.Link.Rules.stays?(&1, blob), do: &1, else: blob))
     elem(WhatsApp.Link.Rules.kept(kept), 0) == epoch
   end
