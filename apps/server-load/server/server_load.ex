@@ -253,6 +253,10 @@ defmodule ServerLoad do
   end
 
   defp refresh_async(call, devices, stored) do
+    # The call its person signed, which a device reads its meter for, is this process's (`Call.client/1`), so it's
+    # taken here, before the reading moves to a task of its own.
+    signed = (OneCore.Call.client(call) || %{})["signed"]
+
     for device <- devices do
       key = {call.subject, device.key}
 
@@ -261,7 +265,7 @@ defmodule ServerLoad do
 
         Task.start(fn ->
           try do
-            measure_one(call, device, had_prior)
+            measure_one(call, device, had_prior, signed)
           after
             release(key)
           end
@@ -270,8 +274,8 @@ defmodule ServerLoad do
     end
   end
 
-  defp measure_one(call, device, had_prior) do
-    answer = Devices.ask(device.key, "load", "now", %{by: call.actor}, (OneCore.Call.client(call) || %{})["signed"])
+  defp measure_one(call, device, had_prior, signed) do
+    answer = Devices.ask(device.key, "load", "now", %{by: call.actor}, signed)
     at = System.os_time(:millisecond)
     database = OneCore.Call.app(call, "database")
 
