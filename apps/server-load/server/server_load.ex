@@ -3,6 +3,10 @@ defmodule ServerLoad do
   How busy a person's computers and the network's servers are, each as it says itself (the device's own tool
   `load_now`, which the One App on a computer and `one` on a server answer), and whether a device is on its charger, as
   it says with `power`; said in words, and shown as the app Device Activity and its widget.
+
+  A reading is kept in memory as it comes, as often as someone asks, and in the database only every `@persist`, so a
+  device that's off is listed with when it last answered, and a server that starts again knows each device's last:
+  a write each time kept a transaction in the bucket for each, about 8,000 a day (4 Dec).
   """
   @behaviour OneCore.App
   alias OneCore.Devices
@@ -203,6 +207,8 @@ defmodule ServerLoad do
   @fresh 4_000
   # Safety expiry (ms) for an in-flight refresh mark, in case a task is killed before its `after` runs.
   @lock_ttl 10_000
+  # How long (ms) between a device's readings written to the database; the rest are kept in memory only.
+  @persist :timer.minutes(10)
 
   # Answers at once with each device's last kept reading, and refreshes stale or missing meters in the background so
   # each device updates as its own meter answers without waiting on the slowest one.
@@ -232,13 +238,18 @@ defmodule ServerLoad do
   defp read_readings(call) do
     database = OneCore.Call.app(call, "database")
 
-    database.transaction(call, @schema, fn db ->
-      for %{"device" => device, "name" => name, "at" => at, "reading" => json} <-
-            database.query(db, "select device, name, at, reading from readings", []),
-          into: %{} do
-        {device, {name, at, JSON.decode!(json)}}
-      end
-    end)
+    kept =
+      database.transaction(call, @schema, fn db ->
+        for %{"device" => device, "name" => name, "at" => at, "reading" => json} <-
+              database.query(db, "select device, name, at, reading from readings", []),
+            into: %{} do
+          {device, {name, at, JSON.decode!(json)}}
+        end
+      end)
+
+    # What's in memory is newer than what the database has.
+    live = for {{:reading, device}, name, at, measured, _written} <- :ets.tab2list(ensure_table()), into: %{}, do: {device, {name, at, measured}}
+    Map.merge(kept, live)
   end
 
   defp refresh_async(call, devices, stored) do
@@ -266,19 +277,29 @@ defmodule ServerLoad do
 
     case answer do
       {:ok, measured} ->
-        json = JSON.encode!(measured)
+        table = ensure_table()
+        key = {:reading, device.key}
+        written = with [{_, _, _, _, written}] <- :ets.lookup(table, key), do: written, else: (_ -> 0)
 
-        database.transaction(call, @schema, fn db ->
-          database.query(
-            db,
-            """
-            insert into readings (device, name, at, reading) values (?, ?, ?, ?)
-            on conflict (device) do update set name = excluded.name, at = excluded.at, reading = excluded.reading
-            """,
-            [device.key, device.name, at, json]
-          )
-        end)
+        written =
+          if at - written >= @persist do
+            database.transaction(call, @schema, fn db ->
+              database.query(
+                db,
+                """
+                insert into readings (device, name, at, reading) values (?, ?, ?, ?)
+                on conflict (device) do update set name = excluded.name, at = excluded.at, reading = excluded.reading
+                """,
+                [device.key, device.name, at, JSON.encode!(measured)]
+              )
+            end)
 
+            at
+          else
+            written
+          end
+
+        :ets.insert(table, {key, device.name, at, measured, written})
         OneCore.Call.changed(call)
 
       {:error, why} ->
@@ -299,7 +320,8 @@ defmodule ServerLoad do
     end
   end
 
-  # In-flight refresh marks, held in a named ETS table owned by a tiny idle process so it outlives request processes.
+  # In-flight refresh marks and each device's last reading, held in a named ETS table owned by a tiny idle process so it
+  # outlives request processes.
   defp claim(key) do
     table = ensure_table()
     now = System.monotonic_time(:millisecond)
