@@ -1,0 +1,6 @@
+{
+  "server/bin/helper/macos-aarch64": {
+    "sha256": "5af89f26e62222d0fd9246bd80c7f825986f0d9b46830cc230a4a73c8f00cf70",
+    "url": "https://github.com/drevantonder/one-apps/releases/download/nifs-0f8a63ee7c52/helper-4d641c2268127edea52def5fb553f3f137b7e6c6bf0b5019c5d4759009895e57-macos-aarch64"
+  }
+}
