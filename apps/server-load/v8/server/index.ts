@@ -36,11 +36,16 @@ export interface Reading {
   readonly containers?: readonly { readonly name: string; readonly kind: string; readonly memory: Space }[];
 }
 
-const space: ObjectSchema = {
-  type: ["object", "null"],
-  properties: { used: { type: "integer", description: "In bytes" }, total: { type: "integer", description: "In bytes" } },
-  required: ["used", "total"],
-} as ObjectSchema;
+const space = {
+  anyOf: [
+    {
+      type: "object",
+      properties: { used: { type: "integer", description: "In bytes" }, total: { type: "integer", description: "In bytes" } },
+      required: ["used", "total"],
+    },
+    { type: "null" },
+  ],
+} as const;
 const busy = { type: "array", items: { type: "integer" }, description: "Percent busy every 5 seconds over the last two minutes, oldest first" } as const;
 
 const reading: ObjectSchema = {
@@ -77,6 +82,8 @@ const reading: ObjectSchema = {
 };
 
 // ---- Readings ----
+
+const METERED = new Set(["linux", "macos", "windows"]);
 
 interface Stored {
   readonly name: string | null;
@@ -121,7 +128,8 @@ async function measure(env: Env<"DEVICES">, device: { id: string; name: string }
 // it last said, as Task Manager and Activity Monitor show the device they run on and a person doesn't wonder where one went.
 async function devices(env: Env<"DB" | "DEVICES">, only?: string): Promise<Reading[]> {
   const matches = (key: string, name: string | null) => only === undefined || only === key || (name ?? "").toLowerCase() === only.toLowerCase();
-  const on = (await env.DEVICES.list()).filter((d) => d.online && matches(d.id, d.name));
+  // Only a computer or a server has a meter (`load_now`): a phone or a browser isn't asked, nor waited on.
+  const on = (await env.DEVICES.list()).filter((d) => d.online && METERED.has(d.os) && matches(d.id, d.name));
   const kept = stored(env);
   const keys = new Set(on.map((d) => d.id));
   const live = await Promise.all(on.map((d) => measure(env, d, kept.get(d.id))));
