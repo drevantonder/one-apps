@@ -80,9 +80,9 @@ function ports(env: Dependencies): Ports {
   const key = (account: string) => `sessions/${account}`;
   return {
     vault: {
-      keep: async (item) => void (await call(env, "keep", { item, random_keys: ["key"] })),
-      encrypt: async (item, data, aad) => unb64((await call<{ sealed: string }>(env, "encrypt", { item, field: "key", data: b64(data), aad })).sealed),
-      decrypt: async (item, sealed, aad) => unb64((await call<{ data: string }>(env, "decrypt", { item, field: "key", sealed: b64(sealed), aad })).data),
+      keep: async (item) => void (await call(env, "keep", { item, random: ["key"] })),
+      encrypt: async (item, data, aad) => unb64((await call<{ data: string }>(env, "encrypt", { item, field: "key", data: b64(data), aad })).data),
+      decrypt: async (item, sealed, aad) => unb64((await call<{ data: string }>(env, "decrypt", { item, field: "key", data: b64(sealed), aad })).data),
       state: async (item, state, message, action) => void (await call(env, "state", { item, state, ...(message ? { message } : {}), ...(action ? { action } : {}) })),
       remove: async (item) => void (await call(env, "remove", { item })),
     },
