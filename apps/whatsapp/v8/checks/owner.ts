@@ -1,4 +1,4 @@
-// A link has one owner at a time, in every interleaving:
+// A link runs on one device at a time, in every interleaving:
 // `bun tooling/explore/explore.ts apps/whatsapp/v8/checks/owner.ts` (in the-one-app, which has the model checker).
 //
 // The real `Links` (`server/links.ts`) runs over an in-memory SQLite for its database and fakes of the Vault and the
@@ -8,7 +8,7 @@
 //
 // After each interleaving:
 // - the session kept is never older than one the app said it kept (a stale start that's told `true` kept a session no
-//   later start's was replaced by);
+//   later start's was replaced by), and a copy on the device a link moved from keeps nothing once it moved;
 // - an account signed out is gone for good: nothing starts it, and, where no request was stopped, no key in the Vault,
 //   no session, no messages and no row that starts it.
 import { Database } from "bun:sqlite";
@@ -18,6 +18,8 @@ import { Links, MIGRATIONS, type Ports } from "../server/links.ts";
 import * as rules from "../server/rules.ts";
 
 const account = "61400000000";
+const a = "devices/a";
+const b = "devices/b";
 const item = `WhatsApp +${account}`;
 const data = btoa("session");
 
@@ -61,17 +63,17 @@ const world = (linked: boolean) => async (): Promise<World> => {
   if (linked) {
     vault.add(item);
     blobs.set(account, rules.blob(1, 1, new TextEncoder().encode("session")));
-    db.exec(`insert into links (account, state, epoch, at, live, beat) values ('${account}', null, 1, 0, 'connected', 0)`);
+    db.exec(`insert into links (account, device, state, epoch, at, live, beat) values ('${account}', '${a}', null, 1, 0, 'connected', 0)`);
   }
   return { db, links, vault, blobs, said };
 };
 
 const epochOf = (w: World) => rules.kept(w.blobs.get(account)!).epoch;
-const row = (w: World) => w.db.query("select state, epoch from links where account = ?").get(account) as { state: string | null; epoch: number } | null;
+const row = (w: World) => w.db.query("select state, epoch, device from links where account = ?").get(account) as { state: string | null; epoch: number; device: string } | null;
 
 // A copy of the link that keeps its session as its program sends it out, as `pump` does, and says what it was told.
-const keeps = (epoch: number, times: number) => async (w: World) => {
-  if (await w.links.storeSession(account, epoch, times, data)) w.said.push({ epoch, times });
+const keeps = (epoch: number, times: number, device = a) => async (w: World) => {
+  if (await w.links.storeSession(account, device, epoch, times, data)) w.said.push({ epoch, times });
 };
 
 const always: Scenario<World>["always"] = ({ world: w }) => {
@@ -121,11 +123,32 @@ export const scenarios: Scenario<World>[] = [
     },
   },
   {
+    name: "a link moves from a to b as a's copy keeps its session, and a's copy keeps nothing once it moved",
+    world: world(true),
+    requests: {
+      // `move`: a's copy keeps its session as it stops, then the row moves and b's start claims it.
+      move: async (w) => {
+        const was = row(w)!;
+        if (await w.links.storeSession(account, was.device, was.epoch, null, data)) w.said.push({ epoch: was.epoch, times: 0 });
+        if (!w.links.move(account, was.epoch, b)) return;
+        const claimed = await w.links.claim(account);
+        if (claimed) await keeps(claimed.epoch, 1, claimed.device)(w);
+      },
+      stale: keeps(1, 2, a),
+      restart: async (w) => {
+        const claimed = await w.links.claim(account);
+        if (claimed) await keeps(claimed.epoch, 1, claimed.device)(w);
+      },
+    },
+    crashes: 1,
+    always,
+  },
+  {
     name: "a link linked twice as it's linked keeps one start's session",
     world: world(false),
     requests: {
-      a: async (w) => void (await w.links.storeSession(account, null, 1, data).catch(() => undefined)),
-      b: async (w) => void (await w.links.storeSession(account, null, 1, data).catch(() => undefined)),
+      a: async (w) => void (await w.links.storeSession(account, a, null, 1, data).catch(() => undefined)),
+      b: async (w) => void (await w.links.storeSession(account, b, null, 1, data).catch(() => undefined)),
     },
     crashes: 1,
     always: ({ world: w }) => {

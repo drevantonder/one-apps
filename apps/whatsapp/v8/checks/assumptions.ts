@@ -21,10 +21,16 @@ export const assumptions = [
     rulesOut: "nothing about a call that wasn't answered: a link's row decides, and a start that's late changes nothing",
   },
   {
-    id: "container-stops",
-    says: "A container stops once nobody has started it for its `idle` time, and its disk, and the links in it, are gone with it.",
-    doc: "core/runtime/types/one.d.ts (`env.CONTAINER`)",
-    rulesOut: "a link that keeps running without being used: `reconcile` uses it each minute while a link runs",
+    id: "program-ends-with-the-runtime",
+    says: "A program an app started on a device runs until it's stopped, it ends, or the runtime that started it does: a device that comes back has none from before.",
+    doc: "core/runtime/types/one.d.ts (`env.PROGRAM.start`)",
+    rulesOut: "a copy of a link that runs on a device nothing has asked since: a link whose beat is old starts again, where its row says",
+  },
+  {
+    id: "device-calls",
+    says: "A call of a device is one message across the internet: it may be lost on its way, or its answer after it ran, and a device that's off doesn't answer.",
+    doc: "core/runtime/types/one.d.ts (`env.DEVICES.call`)",
+    rulesOut: "nothing about a call that wasn't answered: a link's row decides, and a copy that's late changes nothing",
   },
   {
     id: "whatsmeow-stream-replaced",

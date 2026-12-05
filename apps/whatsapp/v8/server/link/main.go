@@ -1,25 +1,23 @@
-// The WhatsApp link: WhatsApp accounts, each linked as WhatsApp Desktop is linked, run by its app's service
-// (`WhatsApp.Link`), which starts this program's container and speaks to it over HTTP on its port (`EXPOSE` in its
-// Dockerfile, or PORT).
+// The WhatsApp link: one WhatsApp account, linked as WhatsApp Desktop is linked, run as a program of its app
+// (`env.PROGRAM.start`) on one of its person's devices.
 //
-// `POST /links` with the session to carry on with, `{"session": "<base64>"}`, empty for a new link, starts a link and
-// answers with its events, a line of JSON each, for as long as the request stays open: first `{"event": "link", "id":
-// "<id>"}`, then every other: `{"event": "messages", ...}`. The link ends when its request does, as a program's does
-// when its input closes. `POST /links/<id>` with a command, `{"do": "send", ...}`, answers with `ok` or `error`. The
-// session is whatsmeow's own database, which is kept in memory only and never written to disk: it goes out as the
-// event `session`, for the service to keep encrypted, as soon as the phone links it and then whenever it has changed,
-// at most every five minutes.
+// Its first line in is the session to carry on with, `{"session": "<base64>"}`, empty for a new link. The first line out is
+// `{"event": "link"}`, once its port answers; every other is
+// an event, `{"event": "messages", ...}`; a `{"event": "beat"}` comes every 20 seconds. A command, `{"do": "send", ...}`,
+// is a `POST` to its port (`PORT`), answered with `ok` or `error`. The session is whatsmeow's own database, which is
+// kept in memory only and never written to disk: it goes out as the event `session`, for the app to keep encrypted, as
+// soon as the phone links it and then whenever it has changed, at most every five minutes.
 //
 // It never tells WhatsApp the user is online or has read a message, so the phone keeps notifying and senders see
-// no reads.
+// no reads. It ends when its input closes, as it does when the One App that started it stops.
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"compress/gzip"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -28,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -50,6 +49,9 @@ import (
 
 // How often the session is looked at, to send it again if it changed.
 const keepEvery = 5 * time.Minute
+
+// How often it says it is up, so the app hears from a quiet link.
+const beatEvery = 20 * time.Second
 
 // whatsApp is what of whatsmeow's client the link uses: everything that reaches WhatsApp goes through it. The test
 // puts a fake in client.go's place, so nothing it runs reaches WhatsApp.
@@ -74,7 +76,6 @@ type link struct {
 	client whatsApp
 
 	mu     sync.Mutex
-	out    func(any)         // sends an event out on the link's request
 	kept   [32]byte          // the hash of the session sent last
 	groups map[string]string // groups' names, as they're learnt
 }
@@ -90,71 +91,64 @@ func main() {
 	log.SetFlags(0)
 	log.SetPrefix("whatsapp link: ")
 	store.SetOSInfo("the One App", [3]uint32{0, 3, 0})
-	http.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") })
-	http.HandleFunc("POST /links", serve)
-	http.HandleFunc("POST /links/{id}", answer)
-	log.Fatal(http.ListenAndServe(":"+cmp.Or(os.Getenv("PORT"), "8080"), nil))
-}
-
-// The links running, by id.
-var links sync.Map
-
-// serve runs a link for as long as its request is open, sending its events out as lines of JSON.
-func serve(w http.ResponseWriter, r *http.Request) {
-	var first struct{ Session string }
-	if err := json.NewDecoder(r.Body).Decode(&first); err != nil {
-		http.Error(w, "its body isn't a session: "+err.Error(), http.StatusBadRequest)
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 1<<20), 256<<20)
+	if !in.Scan() {
 		return
+	}
+	var first struct{ Session string }
+	if err := json.Unmarshal(in.Bytes(), &first); err != nil {
+		log.Fatalf("its first line isn't a session: %v", err)
 	}
 	l, err := open(first.Session)
 	if err != nil {
-		http.Error(w, "opening the session: "+err.Error(), http.StatusBadRequest)
-		return
+		log.Fatalf("opening the session: %v", err)
 	}
-	w.Header().Set("content-type", "application/x-ndjson")
-	flusher := w.(http.Flusher)
-	encoder := json.NewEncoder(w)
-	var mu sync.Mutex
-	done := false
-	// What whatsmeow says after the request has ended goes nowhere.
-	l.out = func(v any) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !done && encoder.Encode(v) == nil {
-			flusher.Flush()
-		}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("PORT"))
+	if err != nil {
+		log.Fatalf("listening: %v", err)
 	}
-	id := rand.Text()
-	links.Store(id, l)
-	l.out(map[string]any{"event": "link", "id": id})
+	http.HandleFunc("POST /{$}", l.answer)
+	go func() { log.Fatal(http.Serve(ln, nil)) }()
+	emit(map[string]any{"event": "link"})
 	if l.device.ID != nil {
 		l.kept = l.hash()
 		if err := l.client.Connect(); err != nil {
 			log.Printf("connecting: %v", err)
 		}
 	}
-	go l.keeping(r.Context())
-	<-r.Context().Done()
-	links.Delete(id)
+	go l.keeping()
+	go func() {
+		for range time.Tick(beatEvery) {
+			emit(map[string]any{"event": "beat"})
+		}
+	}()
+	for in.Scan() {
+	}
 	l.client.Disconnect()
-	mu.Lock()
-	done = true
-	mu.Unlock()
 }
 
-// answer runs a command on a link, answering with `ok` or `error`.
-func answer(w http.ResponseWriter, r *http.Request) {
+var out = struct {
+	sync.Mutex
+	*json.Encoder
+}{Encoder: json.NewEncoder(os.Stdout)}
+
+func emit(v any) {
+	out.Lock()
+	defer out.Unlock()
+	if err := out.Encode(v); err != nil {
+		log.Fatalf("writing out: %v", err)
+	}
+}
+
+// answer runs a command, answering with `ok` or `error`.
+func (l *link) answer(w http.ResponseWriter, r *http.Request) {
 	var c command
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 		http.Error(w, "its body isn't a command: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	found, running := links.Load(r.PathValue("id"))
-	if !running {
-		http.Error(w, "no link "+r.PathValue("id")+" is running", http.StatusNotFound)
-		return
-	}
-	ok, err := found.(*link).do(c)
+	ok, err := l.do(c)
 	w.Header().Set("content-type", "application/json")
 	if err != nil {
 		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
@@ -260,20 +254,13 @@ func (l *link) keep(force bool) (string, error) {
 	l.mu.Unlock()
 	data := base64.StdEncoding.EncodeToString(s)
 	if changed || force {
-		l.out(map[string]any{"event": "session", "data": data})
+		emit(map[string]any{"event": "session", "data": data})
 	}
 	return data, nil
 }
 
-func (l *link) keeping(ctx context.Context) {
-	tick := time.NewTicker(keepEvery)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
+func (l *link) keeping() {
+	for range time.Tick(keepEvery) {
 		if l.device.ID != nil {
 			if _, err := l.keep(false); err != nil {
 				log.Printf("keeping the session: %v", err)
@@ -332,11 +319,11 @@ func (l *link) pair(ctx context.Context, phone string) (any, error) {
 	go func() {
 		for item := range qrs {
 			if item.Event == whatsmeow.QRChannelEventCode {
-				l.out(qrEvent(item.Code))
+				emit(qrEvent(item.Code))
 			} else if item.Event == whatsmeow.QRChannelTimeout.Event {
-				l.out(map[string]any{"event": "unpaired", "ran_out": true})
+				emit(map[string]any{"event": "unpaired", "ran_out": true})
 			} else if item.Event != "success" {
-				l.out(map[string]any{"event": "unpaired", "why": unpaired(item)})
+				emit(map[string]any{"event": "unpaired", "why": unpaired(item)})
 			}
 		}
 	}()
@@ -388,7 +375,7 @@ func (l *link) send(ctx context.Context, to, text string) (any, error) {
 	}
 	sent := stored{Chat: l.key(ctx, jid), ID: resp.ID, Sender: l.device.ID.ToNonAD().String(), FromMe: true, Time: resp.Timestamp.Unix(), Text: text}
 	sent.ChatName = l.name(ctx, sent.Chat, "")
-	l.out(map[string]any{"event": "messages", "messages": []stored{sent}})
+	emit(map[string]any{"event": "messages", "messages": []stored{sent}})
 	return map[string]any{"chat": sent.Chat, "name": sent.ChatName}, nil
 }
 
@@ -441,21 +428,21 @@ func (l *link) handle(evt any) {
 	ctx := context.Background()
 	switch e := evt.(type) {
 	case *events.PairSuccess:
-		l.out(map[string]any{"event": "paired", "account": e.ID.User})
+		emit(map[string]any{"event": "paired", "account": e.ID.User})
 		if _, err := l.keep(true); err != nil {
 			log.Printf("keeping the session: %v", err)
 		}
 	case *events.Connected:
-		l.out(map[string]any{"event": "connected"})
+		emit(map[string]any{"event": "connected"})
 	case *events.Disconnected:
-		l.out(map[string]any{"event": "disconnected"})
+		emit(map[string]any{"event": "disconnected"})
 	case *events.LoggedOut:
-		l.out(map[string]any{"event": "unlinked", "why": fmt.Sprint(e.Reason)})
+		emit(map[string]any{"event": "unlinked", "why": fmt.Sprint(e.Reason)})
 	case *events.StreamReplaced:
-		l.out(map[string]any{"event": "replaced"})
+		emit(map[string]any{"event": "replaced"})
 	case *events.Message:
 		if m, ok := l.message(ctx, e); ok {
-			l.out(map[string]any{"event": "messages", "messages": []stored{m}})
+			emit(map[string]any{"event": "messages", "messages": []stored{m}})
 		}
 	case *events.HistorySync:
 		var chats []map[string]any
@@ -480,13 +467,13 @@ func (l *link) handle(evt any) {
 			}
 			chats = append(chats, map[string]any{"jid": key, "name": l.name(ctx, key, ""), "unread": conv.GetUnreadCount(), "last": conv.GetConversationTimestamp()})
 		}
-		l.out(map[string]any{"event": "history", "chats": chats, "messages": messages})
+		emit(map[string]any{"event": "history", "chats": chats, "messages": messages})
 	case *events.MarkChatAsRead:
 		unread := 0
 		if !e.Action.GetRead() {
 			unread = 1
 		}
-		l.out(map[string]any{"event": "unread", "jid": l.key(ctx, e.JID), "unread": unread})
+		emit(map[string]any{"event": "unread", "jid": l.key(ctx, e.JID), "unread": unread})
 	case *events.GroupInfo:
 		if e.Name != nil {
 			l.named(e.JID.String(), e.Name.Name)
@@ -495,10 +482,10 @@ func (l *link) handle(evt any) {
 		l.named(e.JID.String(), e.GroupName.Name)
 	case *events.Contact:
 		if n := cmp.Or(e.Action.GetFullName(), e.Action.GetFirstName()); n != "" {
-			l.out(map[string]any{"event": "name", "jid": l.key(ctx, e.JID), "name": n})
+			emit(map[string]any{"event": "name", "jid": l.key(ctx, e.JID), "name": n})
 		}
 	case *events.PushName:
-		l.out(map[string]any{"event": "name", "jid": l.key(ctx, e.JID), "name": l.name(ctx, l.key(ctx, e.JID), e.NewPushName)})
+		emit(map[string]any{"event": "name", "jid": l.key(ctx, e.JID), "name": l.name(ctx, l.key(ctx, e.JID), e.NewPushName)})
 	}
 }
 
@@ -506,7 +493,7 @@ func (l *link) named(jid, name string) {
 	l.mu.Lock()
 	l.groups[jid] = name
 	l.mu.Unlock()
-	l.out(map[string]any{"event": "name", "jid": jid, "name": name})
+	emit(map[string]any{"event": "name", "jid": jid, "name": name})
 }
 
 // message is how a message is kept, or false for what isn't for people (reactions, key exchanges) and for edits
@@ -516,10 +503,10 @@ func (l *link) message(ctx context.Context, e *events.Message) (stored, bool) {
 	if pm := e.Message.GetProtocolMessage(); pm != nil {
 		switch pm.GetType() {
 		case waE2E.ProtocolMessage_REVOKE:
-			l.out(map[string]any{"event": "edit", "chat": chat, "id": pm.GetKey().GetID(), "text": "(deleted)"})
+			emit(map[string]any{"event": "edit", "chat": chat, "id": pm.GetKey().GetID(), "text": "(deleted)"})
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
 			if t := text(pm.GetEditedMessage()); t != "" {
-				l.out(map[string]any{"event": "edit", "chat": chat, "id": pm.GetKey().GetID(), "text": t})
+				emit(map[string]any{"event": "edit", "chat": chat, "id": pm.GetKey().GetID(), "text": t})
 			}
 		}
 		return stored{}, false

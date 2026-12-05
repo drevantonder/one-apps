@@ -2,15 +2,16 @@
 // messages and chats they hear, and each link's session, kept encrypted as a blob of the app's own artifact under a key
 // only the Vault's edge holds.
 //
-// A link's `epoch`, a fencing token, goes up each time a start of it claims it (`claim`), and whatever a link does to
-// what's kept is done only while the row still says its `epoch` (`rules.ts`). A signed-out account's row stays, as
+// Each link runs on one of its person's devices at a time, the `device` of its row, which `move` changes. A link's `epoch`,
+// a fencing token, goes up each time a start of it claims it (`claim`) and as it moves, so a device and an `epoch` are
+// one start of it, and whatever a link does to what's kept is done only while the row still says its `epoch` (`rules.ts`). A signed-out account's row stays, as
 // `signed_out`, so its `epoch` never goes back. The session's blob says which `epoch` kept it and how many times, and a
 // start keeps it again as its own first, so one from a stale start never replaces what a later one carries on from.
 import type { SqlStorage } from "one";
 import * as rules from "./rules.ts";
 
 export const MIGRATIONS = [
-  "create table links (account text primary key, state text, epoch integer not null default 0, at integer, live text, link_id text, beat integer not null default 0)",
+  "create table links (account text primary key, device text not null, state text, epoch integer not null default 0, at integer, live text, link_id text, port integer, rest text not null default '', beat integer not null default 0)",
   `create table chats (
      account text not null, jid text not null, name text not null default '', unread integer not null default 0,
      last integer not null default 0, primary key (account, jid)
@@ -22,8 +23,8 @@ export const MIGRATIONS = [
    )`,
   "create index messages_by_chat on messages (account, chat, time)",
   "create index messages_by_time on messages (account, time)",
-  // Linking a phone is in one state at a time, kept once it's over for the screen to say so; `run` says which start of it.
-  "create table pairing (id integer primary key check (id = 1), run integer not null, state text not null, qr text, text text, code text, account text, why text, beat integer not null default 0)",
+  // Linking a phone is in one state at a time on each device, kept once it's over for the screen to say so; `run` says which start of it.
+  "create table pairing (device text primary key, run integer not null, state text not null, qr text, text text, code text, account text, why text, link_id text, port integer, rest text not null default '', beat integer not null default 0)",
 ];
 
 /** What it asks of the platform: the Vault, the app's artifact, and a notification to its person. */
@@ -47,11 +48,14 @@ export interface Ports {
 
 export type Link = {
   readonly account: string;
+  readonly device: string;
   readonly state: string | null;
   readonly epoch: number;
   readonly at: number | null;
   readonly live: string | null;
   readonly link_id: string | null;
+  readonly port: number | null;
+  readonly rest: string;
   readonly beat: number;
 };
 
@@ -85,16 +89,17 @@ export class Links {
     return this.sql.exec("update links set beat = ?, live = coalesce(?, live) where account = ? and epoch = ? and state is null returning account", now(), live ?? null, account, epoch).toArray().length > 0;
   }
 
-  /** Starts `account`'s link as a new `epoch`, given with the session to carry on from, kept again as this start's, or null where it's ended. */
-  async claim(account: string): Promise<{ epoch: number; session: string } | null> {
-    const claimed = this.sql.exec<{ epoch: number }>("update links set epoch = epoch + 1, live = 'connecting', link_id = null, beat = ? where account = ? and state is null returning epoch", now(), account).toArray();
+  /** Starts `account`'s link as a new `epoch` on its device, given with the session to carry on from, kept again as this start's, or null where it's ended. */
+  async claim(account: string): Promise<{ epoch: number; device: string; session: string; replaces: string | null } | null> {
+    const replaces = this.sql.exec<{ link_id: string | null }>("select link_id from links where account = ? and state is null", account).toArray()[0]?.link_id ?? null;
+    const claimed = this.sql.exec<{ epoch: number; device: string }>("update links set epoch = epoch + 1, live = 'connecting', link_id = null, port = null, rest = '', beat = ? where account = ? and state is null returning epoch, device", now(), account).toArray();
     if (claimed.length === 0) return null;
-    const epoch = claimed[0]!.epoch;
+    const { epoch, device } = claimed[0]!;
     const stored = await this.ports.sessions.read(account);
     if (!stored) throw new Error(`+${account} has no session kept: link it again`);
     const data = await this.ports.vault.decrypt(item(account), rules.kept(stored).sealed, account);
     await this.seal(account, epoch, 0, data);
-    return { epoch, session: base64(data) };
+    return { epoch, device, session: base64(data), replaces };
   }
 
   /**
@@ -103,20 +108,24 @@ export class Links {
    * session kept is left as it is where it's newer. A link just linked has no `epoch` yet: it gets its key, its blob and
    * then its row here, and its `epoch`, which it's given.
    */
-  async storeSession(account: string, epoch: number | null, times: number, data: string): Promise<number | boolean> {
+  async storeSession(account: string, device: string, epoch: number | null, times: number | null, data: string): Promise<number | boolean> {
     if (epoch !== null) {
-      const own = this.sql.exec("select 1 from links where account = ? and epoch = ? and state is null", account, epoch).toArray();
-      return own.length > 0 && (await this.seal(account, epoch, times, bytes(data)));
+      const own = this.sql.exec("select 1 from links where account = ? and device = ? and epoch = ? and state is null", account, device, epoch).toArray();
+      if (own.length === 0) return false;
+      // Where the link stops, its session is kept as the one after the last this start kept.
+      const was = times === null ? await this.ports.sessions.read(account) : null;
+      return await this.seal(account, epoch, times ?? (was ? rules.kept(was).times + 1 : 1), bytes(data));
     }
     const rows = this.sql.exec<{ state: string | null; epoch: number }>("select state, epoch from links where account = ?", account).toArray();
-    if (rows[0] && rows[0].state === null) throw new Error(`+${account} is linked already`);
+    if (rows[0] && rows[0].state === null) throw new Error(`+${account} is linked already: whatsapp_move moves it`);
     const next = (rows[0]?.epoch ?? 0) + 1;
     await this.ports.vault.keep(item(account));
     await this.seal(account, next, 1, bytes(data));
     const linked = this.sql
       .exec(
-        "insert into links (account, state, epoch, at, live, beat) values (?, null, ?, ?, 'connected', ?) on conflict (account) do update set state = null, epoch = excluded.epoch, at = excluded.at, live = 'connected', beat = excluded.beat where links.epoch = excluded.epoch - 1 returning epoch",
+        "insert into links (account, device, state, epoch, at, live, beat) values (?, ?, null, ?, ?, 'connected', ?) on conflict (account) do update set device = excluded.device, state = null, epoch = excluded.epoch, at = excluded.at, live = 'connected', beat = excluded.beat where links.epoch = excluded.epoch - 1 returning epoch",
         account,
+        device,
         next,
         now(),
         now(),
@@ -158,6 +167,15 @@ export class Links {
     await this.ports.sessions.remove(account);
     for (const table of ["messages", "chats"]) this.sql.exec(`delete from ${table} where account = ?`, account);
     return true;
+  }
+
+  /**
+   * Moves a link, as it is at `epoch`, to `device`: a new `epoch`, so what the device it was on does or says after changes
+   * nothing, and the link it moves to starts from its beat, as soon as it's looked for. False where the link changed
+   * meanwhile, so it didn't move.
+   */
+  move(account: string, epoch: number, device: string): boolean {
+    return this.sql.exec("update links set device = ?, state = null, epoch = epoch + 1, at = ?, live = 'connecting', link_id = null, port = null, rest = '', beat = 0 where account = ? and epoch = ? returning epoch", device, now(), account, epoch).toArray().length > 0;
   }
 
   /** What a link heard: messages, chats, names, reads and edits, kept as rows. */

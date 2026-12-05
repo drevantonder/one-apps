@@ -1,0 +1,14 @@
+{
+  "server/link/macos-aarch64": {
+    "sha256": "9a9ca002008c08e7c5cda8cdce4115e3548ea109469b7ecc1ba07017d7343e17",
+    "url": "https://github.com/drevantonder/one-apps/releases/download/whatsapp-link-a69332cbbbaa/macos-aarch64"
+  },
+  "server/link/linux-x86_64": {
+    "sha256": "e569febf11fbd09e1ef9f22703a5e1aec959f24f3428e8663089f394d6354164",
+    "url": "https://github.com/drevantonder/one-apps/releases/download/whatsapp-link-a69332cbbbaa/linux-x86_64"
+  },
+  "server/link/linux-aarch64": {
+    "sha256": "b92a1a87583ba0e368a9a320ad6369ca4267b6302b1902840b921fd107622652",
+    "url": "https://github.com/drevantonder/one-apps/releases/download/whatsapp-link-a69332cbbbaa/linux-aarch64"
+  }
+}
