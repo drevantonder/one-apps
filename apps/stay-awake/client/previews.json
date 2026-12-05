@@ -1,0 +1,84 @@
+{
+  "Stay Awake, on": {
+    "component": "mac",
+    "page": "components/mac.html#mac&device=dev1",
+    "answers": {
+      "stay-awake_macs": {
+        "macs": [
+          {
+            "name": "Alex's Laptop",
+            "device": "dev1",
+            "on": true,
+            "holding": true,
+            "plugged_in": true
+          }
+        ]
+      }
+    },
+    "size": [
+      600,
+      160
+    ]
+  },
+  "Stay Awake, off": {
+    "like": "Stay Awake, on",
+    "page": "components/mac.html#mac&device=dev1",
+    "answers": {
+      "stay-awake_macs": {
+        "macs": [
+          {
+            "name": "Alex's Laptop",
+            "device": "dev1",
+            "on": false,
+            "holding": false,
+            "plugged_in": true
+          }
+        ]
+      }
+    }
+  },
+  "Stay Awake, on battery": {
+    "like": "Stay Awake, on",
+    "page": "components/mac.html#mac&device=dev1",
+    "answers": {
+      "stay-awake_macs": {
+        "macs": [
+          {
+            "name": "Alex's Laptop",
+            "device": "dev1",
+            "on": true,
+            "holding": false,
+            "plugged_in": false
+          }
+        ]
+      }
+    }
+  },
+  "Stay Awake, can't ask the Mac": {
+    "like": "Stay Awake, on",
+    "page": "components/mac.html#mac&device=dev1",
+    "answers": {
+      "stay-awake_macs": {
+        "macs": [
+          {
+            "name": "Alex's Laptop",
+            "device": "dev1",
+            "problem": "Its One App isn't open."
+          }
+        ]
+      }
+    }
+  },
+  "Stay Awake, can't answer": {
+    "like": "Stay Awake, on",
+    "page": "components/mac.html#mac&device=dev1",
+    "errors": [
+      "isn't answering"
+    ],
+    "answers": {
+      "stay-awake_macs": {
+        "$error": "Stay Awake isn't answering right now."
+      }
+    }
+  }
+}
