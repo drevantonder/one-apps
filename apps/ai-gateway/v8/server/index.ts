@@ -171,12 +171,17 @@ interface Hosted {
 }
 
 // The Vault items switched on for this app: whoever the call is for's, then the network's, whose items by a name of
-// theirs they don't see.
-async function hosted(env: Env<"APPS">): Promise<Hosted[]> {
-  const { items } = await env.APPS.call<{ items: { name: string; artifact: string }[] }>("vault", "items", {});
-  // An item's artifact is `<owner>/made/vault/items/<name>`: users/alice, groups/team or network.
-  const all = items.map((i) => ({ owner: i.artifact.split("/made/")[0]!, item: i.name }));
-  all.sort((a, b) => Number(a.owner === "network") - Number(b.owner === "network"));
+// theirs they don't see. The network's Vault is read as the network: a key its owners switched on serves every member.
+async function hosted(env: Env<"APPS">, ctx: CallContext): Promise<Hosted[]> {
+  const owners = ctx.subject === "network" ? ["network"] : [ctx.subject, "network"];
+  const all = (
+    await Promise.all(
+      owners.map(async (owner) => {
+        const { items } = await env.APPS.call<{ items: { name: string }[] }>("vault", "items", {}, { subject: owner });
+        return items.map((i) => ({ owner, item: i.name }));
+      }),
+    )
+  ).flat();
   const seen = new Set<string>();
   return all.filter(({ item }) => !seen.has(item.toLowerCase()) && !!seen.add(item.toLowerCase()));
 }
@@ -189,8 +194,14 @@ function provider(all: readonly Hosted[], name: string): Hosted {
   );
 }
 
-const value = async (env: Env<"APPS">, item: string, field: string) =>
-  (await env.APPS.call<{ value: string }>("vault", "value", { item, field })).value;
+const value = async (env: Env<"APPS">, { owner, item }: Hosted, field: string) =>
+  (await env.APPS.call<{ value: string }>("vault", "value", { item, field }, { subject: owner })).value;
+
+// A call for a person that names the network's provider is run again as the network, which is the only way its key is
+// filled into the request: a member needn't reach the network's Vault themselves, as its key serves everyone.
+function forwarded<T extends JsonValue>(env: Env<"APPS">, ctx: CallContext, found: Hosted, tool: string, args: Json): Promise<T> | undefined {
+  return found.owner === "network" && ctx.subject !== "network" ? env.APPS.call<T>("ai-gateway", tool, args as JsonObject, { subject: "network" }) : undefined;
+}
 
 // A model's id, as Agentgateway, Cloudflare's AI Gateway, OpenCode and LiteLLM write it: its provider, then the provider's
 // own name for it, which may have / in it too (OpenRouter's anthropic/claude-sonnet-4.5).
@@ -249,11 +260,12 @@ async function localProvider(env: Env<"DEVICES">) {
 // A Vault item's provider and its models, as it lists them at `/models`. Workers AI lists its own elsewhere, in
 // OpenRouter's marketplace shape, which says what each takes and gives. Anthropic's is asked with its own headers, as
 // its API takes a key only there.
-async function listing(env: Env<"APPS" | "FETCH">, { owner, item }: Hosted) {
+async function listing(env: Env<"APPS" | "FETCH">, host: Hosted) {
+  const { owner, item } = host;
   const base = { id: item, owner };
   const headers = { authorization: "Bearer {{api_key}}", "x-api-key": "{{api_key}}", "anthropic-version": "2023-06-01" };
   try {
-    const url = endpoint(await value(env, item, "url"));
+    const url = endpoint(await value(env, host, "url"));
     const at = url.endsWith("/ai/v1") ? `${url.slice(0, -"/v1".length)}/models/search?format=openrouter` : `${url}/models`;
     const response = await env.FETCH(at, { headers, vault: item });
     if (response.status < 200 || response.status > 299) return { ...base, url, up: false, models: [], problem: `It answered ${response.status} when asked for its models.` };
@@ -272,9 +284,17 @@ async function listing(env: Env<"APPS" | "FETCH">, { owner, item }: Hosted) {
   }
 }
 
-async function providers(env: Env<"APPS" | "FETCH" | "DEVICES">) {
-  const [here, ...others] = await Promise.all([localProvider(env), ...(await hosted(env)).map((h) => listing(env, h))]);
-  return [here!, ...others];
+type Listing = Awaited<ReturnType<typeof listing>>;
+
+async function providers(env: Env<"APPS" | "FETCH" | "DEVICES">, ctx: CallContext): Promise<Listing[]> {
+  const all = await hosted(env, ctx);
+  const theirs = all.filter((h) => h.owner === ctx.subject || ctx.subject === "network");
+  const network = all.filter((h) => !theirs.includes(h));
+  const [here, ...others] = await Promise.all([localProvider(env), ...theirs.map((h) => listing(env, h))]);
+  // The network's, as the network lists them (see `forwarded`), the ones a name of theirs doesn't hide.
+  const [first] = network;
+  const lent = first ? ((await forwarded<{ data: Listing[] }>(env, ctx, first, "providers", {}))?.data ?? []) : [];
+  return [here!, ...others, ...lent.filter((p) => p.id !== "local" && network.some((h) => h.item === p.id))];
 }
 
 // ---- Completions ----
@@ -301,8 +321,8 @@ async function fetched(env: Env<"FETCH">, item: string, url: string, headers: Re
 }
 
 // Sends a completion to the provider.
-async function completion(env: Env<"APPS" | "FETCH" | "DEVICES">, providerName: string, model: string, body: JsonObject): Promise<Answer> {
-  if (providerName === "local") {
+async function completion(env: Env<"APPS" | "FETCH" | "DEVICES">, found: Hosted | "local", model: string, body: JsonObject): Promise<Answer> {
+  if (found === "local") {
     // The machines that have the model, until one answers.
     const machines = (await env.DEVICES.list()).filter((d) => d.online && ["macos", "linux", "windows"].includes(d.os));
     let down = `No machine of yours that's up has ${model}`;
@@ -316,9 +336,8 @@ async function completion(env: Env<"APPS" | "FETCH" | "DEVICES">, providerName: 
     }
     return { status: null, body: down };
   }
-  const { item } = provider(await hosted(env), providerName);
-  const url = endpoint(await value(env, item, "url")) + "/chat/completions";
-  return fetched(env, item, url, json({ authorization: "Bearer {{api_key}}" }), body);
+  const url = endpoint(await value(env, found, "url")) + "/chat/completions";
+  return fetched(env, found.item, url, json({ authorization: "Bearer {{api_key}}" }), body);
 }
 
 // Takes the image parts out of a decision's `input` when it's a list of parts, as the other parts and the images, each
@@ -350,9 +369,9 @@ function image(part: Json): [string, string] | null {
 // Sends a decision request to the provider: translates the differences between Google's Gemini Decisions API (`input` at
 // `/decisions`, `x-goog-api-key`, image parts as they are), Cloudflare Workers AI (`state` at `/run/<model>`, images in
 // `images`) and Typesafe System One (`state` at `/systemone`, images in `assets`).
-async function decision(env: Env<"APPS" | "FETCH">, providerName: string, model: string, request: Json): Promise<Answer> {
-  const { item } = provider(await hosted(env), providerName);
-  const url = endpoint(await value(env, item, "url"));
+async function decision(env: Env<"APPS" | "FETCH">, found: Hosted, model: string, request: Json): Promise<Answer> {
+  const { item } = found;
+  const url = endpoint(await value(env, found, "url"));
   const bearer = { authorization: "Bearer {{api_key}}" };
   let target: string;
   let headers: Record<string, string>;
@@ -498,7 +517,10 @@ export const chat_completions = mutation({
     // A tool answers once, so the completion is asked for whole.
     const { stream: _stream, ...request } = args as Json;
     const began = Date.now();
-    const { status, body } = await completion(env, providerName, model, { ...request, model } as JsonObject);
+    const found = providerName === "local" ? "local" : provider(await hosted(env, ctx), providerName);
+    const lent = found === "local" ? undefined : forwarded(env, ctx, found, "chat_completions", args);
+    if (lent) return lent as never;
+    const { status, body } = await completion(env, found, model, { ...request, model } as JsonObject);
     const took = Date.now() - began;
     let response: Json | null = null;
     if (status !== null && status >= 200 && status <= 299) {
@@ -555,7 +577,10 @@ export const decisions = mutation({
   async handler(args: Json, env: Env<"APPS" | "FETCH" | "TELEMETRY" | "DB" | "NOTIFY">, ctx) {
     const [providerName, model] = modelOf(args.model);
     const began = Date.now();
-    const { status, body } = await decision(env, providerName, model, args);
+    const found = provider(await hosted(env, ctx), providerName);
+    const lent = forwarded(env, ctx, found, "decisions", args);
+    if (lent) return lent as never;
+    const { status, body } = await decision(env, found, model, args);
     const took = Date.now() - began;
     let response: Json | null = null;
     if (status !== null && status >= 200 && status <= 299) {
@@ -626,7 +651,7 @@ export const providers_ = query({
     },
     required: ["data"],
   },
-  handler: async (_args, env: Env<"APPS" | "FETCH" | "DEVICES">) => ({ data: await providers(env) }),
+  handler: async (_args, env: Env<"APPS" | "FETCH" | "DEVICES">, ctx) => ({ data: await providers(env, ctx) }),
 });
 
 export const models = query({
@@ -653,9 +678,9 @@ export const models = query({
     },
     required: ["object", "data"],
   },
-  handler: async (_args, env: Env<"APPS" | "FETCH" | "DEVICES">) => ({
+  handler: async (_args, env: Env<"APPS" | "FETCH" | "DEVICES">, ctx) => ({
     object: "list" as const,
-    data: (await providers(env)).filter((p) => p.up).flatMap((p) => p.models),
+    data: (await providers(env, ctx)).filter((p) => p.up).flatMap((p) => p.models),
   }),
 });
 
