@@ -43,28 +43,11 @@ const look = styles({
 interface Window {
   used?: number | null
   resets_at?: number | null
-  will_last?: boolean
+  will_last?: boolean | null
 }
 
 /** A plan of one account, as `ai-usage_status` answers it. */
-interface Plan {
-  id: string
-  title: string
-  plan?: string
-  account?: string
-  machines: string[]
-  active?: boolean
-  disabled?: boolean
-  updated_ago: string
-  outdated?: boolean
-  note?: string
-  session?: Window
-  weekly?: Window
-  monthly?: Window
-  models?: (Window & { name: string })[]
-  extra?: { used: number; limit: number }
-  alarm?: { text: string; tone?: string; resets_at?: number | null }
-}
+type Plan = Awaited<ReturnType<typeof status>>["providers"][number]
 
 // Times arrive as instants and are said here, in this device's own time zone and language, as its clock is.
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
@@ -98,7 +81,7 @@ const marks: Record<string, { src: string; inset?: boolean }> = { claude: { src:
 
 const on = (p: Plan) => (p.machines.length ? `on ${p.machines.join(", ")}` : "")
 
-function Meter(props: { label: string; window?: Window }) {
+function Meter(props: { label: string; window: Window | null }) {
   return (
     <Show when={props.window?.used != null && props.window}>
       {(window) => (
@@ -143,7 +126,7 @@ function Account(props: { plan: Plan; several: boolean }) {
         <Meter label="Session" window={p().session} />
         <Meter label="Weekly" window={p().weekly} />
         <Meter label="Monthly" window={p().monthly} />
-        <For each={p().models} keyed={(m) => m.name}>{(m) => <Meter label={m().name} window={m()} />}</For>
+        <For each={p().models} keyed={(m) => m.name}>{(m) => <Meter label={m().name ?? ""} window={m()} />}</For>
         <Show when={p().extra}>
           {(extra) => (
             <View style={look.extra}>
@@ -183,7 +166,7 @@ function Provider(props: { plans: Plan[] }) {
   )
 }
 
-function Plans(props: { usage: { providers: Plan[]; problem?: string } }) {
+function Plans(props: { usage: Awaited<ReturnType<typeof status>> }) {
   const ids = () => [...new Set(props.usage.providers.map((p) => p.id))]
   return (
     <Show when={!props.usage.problem} fallback={<Problem heading="Can't read your AI plans" text={props.usage.problem} />}>
@@ -206,7 +189,7 @@ export const args = {
 } as const;
 
 export default function AIUsage(props: RouteSectionProps<typeof args>) {
-  const usage = createMemo(() => status(props.params) as Promise<{ providers: Plan[]; problem?: string }>);
+  const usage = createMemo(() => status(props.params));
   // The times are said from now, so they're said again each minute while they can be seen.
   const every = setInterval(() => visible() && setNow(Date.now()), 60_000);
   onCleanup(() => clearInterval(every));

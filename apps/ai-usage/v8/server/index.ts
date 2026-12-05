@@ -403,13 +403,18 @@ const plan: ObjectSchema = {
     active: { type: "boolean", description: "Whether it's the account in use" },
     disabled: { type: "boolean" },
     alarm: {
-      type: ["object", "null"],
       description: "Why it needs looking at: out now, or running out before it resets",
-      properties: {
-        tone: { type: "string", enum: ["danger", "warn"] },
-        text: { type: "string" },
-        resets_at: { type: ["integer", "null"], description: "When an exhausted window resets, in milliseconds since 1970" },
-      },
+      anyOf: [
+        {
+          type: "object",
+          properties: {
+            tone: { type: "string", enum: ["danger", "warn"] },
+            text: { type: "string" },
+            resets_at: { type: ["integer", "null"], description: "When an exhausted window resets, in milliseconds since 1970" },
+          },
+        },
+        { type: "null" },
+      ],
     },
     plan: { type: ["string", "null"] },
     machines: { type: "array", items: { type: "string" }, description: "Where it's signed in" },
@@ -433,9 +438,8 @@ const plan: ObjectSchema = {
       },
     },
     extra: {
-      type: ["object", "null"],
       description: "Extra usage this month, in US dollars",
-      properties: { used: { type: "number" }, limit: { type: "number" } },
+      anyOf: [{ type: "object", properties: { used: { type: "number" }, limit: { type: "number" } } }, { type: "null" }],
     },
     steer: { type: "string", description: "Which pool to spend, from Claude's per-model windows" },
   },
