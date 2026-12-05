@@ -457,7 +457,7 @@ export const account = query({
   args: { type: "object", required: ["account"], properties: { account: { type: "string", description: "Its number, +61..." } } },
   returns: {
     type: "object",
-    properties: { account: { type: "object", description: "null once it's gone", properties: ACCOUNT_OUT } },
+    properties: { account: { anyOf: [{ type: "object", properties: ACCOUNT_OUT }, { type: "null" }] } },
     required: ["account"],
   },
   handler: (args, env: Env<"DB">) => ({ account: accountsOf(env).find((a) => a.account === args.account) ?? null }),
