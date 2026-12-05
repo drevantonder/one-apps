@@ -189,7 +189,8 @@ function provider(all: readonly Hosted[], name: string): Hosted {
   );
 }
 
-const value = (env: Env<"APPS">, item: string, field: string) => env.APPS.call<string>("vault", "value", { item, field });
+const value = async (env: Env<"APPS">, item: string, field: string) =>
+  (await env.APPS.call<{ value: string }>("vault", "value", { item, field })).value;
 
 // A model's id, as Agentgateway, Cloudflare's AI Gateway, OpenCode and LiteLLM write it: its provider, then the provider's
 // own name for it, which may have / in it too (OpenRouter's anthropic/claude-sonnet-4.5).
