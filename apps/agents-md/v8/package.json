@@ -1,0 +1,7 @@
+{
+  "name": "agents-md",
+  "private": true,
+  "dependencies": {
+    "yaml": "^2.8.1"
+  }
+}
