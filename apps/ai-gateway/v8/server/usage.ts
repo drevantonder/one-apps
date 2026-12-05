@@ -18,10 +18,12 @@ export interface Owners {
 const day = () => new Date().toISOString().slice(0, 10);
 
 export class Usage {
-  constructor(
-    private readonly sql: SqlStorage,
-    private readonly owners: Owners,
-  ) {}
+  private readonly sql: SqlStorage;
+  private readonly owners: Owners;
+  constructor(sql: SqlStorage, owners: Owners) {
+    this.sql = sql;
+    this.owners = owners;
+  }
 
   /**
    * Counts the `neurons` that `app` used today, for the network, and where that takes the day's total past `limit` for the
