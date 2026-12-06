@@ -6,7 +6,7 @@
 // with its last reading. A reading is kept in the database only every ten minutes, by the schedule, so a device that's
 // off is listed with when it last answered, and a server that starts again knows each device's last: a write for each
 // reading kept a transaction in the bucket for each, about 8,000 a day (4 Dec). Asking only reads.
-import { defineApp, mutation, query, RefusedError, schedule, type Env, type JsonObject, type ObjectSchema } from "one";
+import { defineApp, mutation, onEvent, query, RefusedError, schedule, type Env, type JsonObject, type ObjectSchema } from "one";
 import { layout } from "./widget.ts";
 
 // How long a device has to answer.
@@ -99,7 +99,7 @@ function stored(env: Env<"DB">): Map<string, Stored> {
 }
 
 // What a device says of itself now, or, if it doesn't say, its last reading, with its age, or the problem if it has none.
-async function ask(env: Env<"DEVICES">, device: { id: string; name: string }): Promise<JsonObject> {
+async function ask(env: Env<"DEVICES">, device: { id: string; name: string | null }): Promise<JsonObject> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -113,7 +113,7 @@ async function ask(env: Env<"DEVICES">, device: { id: string; name: string }): P
   }
 }
 
-async function measure(env: Env<"DEVICES">, device: { id: string; name: string }, before: Stored | undefined): Promise<Reading> {
+async function measure(env: Env<"DEVICES">, device: { id: string; name: string | null }, before: Stored | undefined): Promise<Reading> {
   const base = { device: device.id, name: device.name };
   try {
     return { ...(await ask(env, device)), ...base, at: Date.now() } as Reading;
@@ -186,6 +186,28 @@ export const now = query({
   handler: async (args, env: Env<"DB" | "DEVICES">) => ({ devices: await devices(env, args.device), power: power(env) }),
 });
 
+function recordPower(env: Env<"DB">, device: string, name: string | null, charging: boolean): number {
+  // Since when is kept while it says the same again.
+  const { since } = env.DB.sql
+    .exec<{ since: number }>(
+      `insert into power (device, name, charging, since) values (?, ?, ?, ?)
+       on conflict (device) do update set name = excluded.name, charging = excluded.charging,
+         since = case when power.charging = excluded.charging then power.since else excluded.since end
+       returning since`,
+      device, name, charging ? 1 : 0, Date.now(),
+    )
+    .one();
+  return since;
+}
+
+/** Records a device's charger state when it publishes the platform `device.power` event. */
+export const onDevicePower = onEvent<{ device: string; name?: string | null; charging: boolean }, "DB">({
+  event: "device.power",
+  handler: (payload, env) => {
+    recordPower(env, payload.device, payload.name ?? null, payload.charging);
+  },
+});
+
 export const power_ = mutation({
   name: "power",
   changes: ["now"],
@@ -207,17 +229,7 @@ export const power_ = mutation({
   handler: (args, env: Env<"DB">, ctx) => {
     const device = ctx.caller.kind === "person" ? ctx.caller.device : undefined;
     if (!device) throw new RefusedError("Only a device says whether it's on its charger.");
-    // Since when is kept while it says the same again.
-    const { since } = env.DB.sql
-      .exec<{ since: number }>(
-        `insert into power (device, name, charging, since) values (?, ?, ?, ?)
-         on conflict (device) do update set name = excluded.name, charging = excluded.charging,
-           since = case when power.charging = excluded.charging then power.since else excluded.since end
-         returning since`,
-        device, args.name ?? null, args.charging ? 1 : 0, Date.now(),
-      )
-      .one();
-    return { since };
+    return { since: recordPower(env, device, args.name ?? null, args.charging) };
   },
 });
 

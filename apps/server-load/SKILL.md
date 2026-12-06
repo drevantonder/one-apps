@@ -13,7 +13,7 @@ at once with each device's last kept reading (with its timestamp `at`) and refre
 listing every device that's measured, on or not, with its memory (as Activity Monitor counts it on a Mac), CPU, GPU
 and disk, its CPU and GPU over the last two minutes, and the containers it hosts. Use it before giving a device heavy
 work, to pick the one with most to spare. A device that's off says when it was last seen. `now` also says whether each device that tells it, as an iPhone
-does by a Shortcuts automation, is on its charger, and since when; a device says so with `power`.
+does by a Shortcuts automation, is on its charger, and since when (from `device.power` events, or `power`).
 
 Each device measures itself: a computer while the One App is open on it, and a network server always (its `one`),
 each answering `load_now`, so there's nothing to install. Only the caller's own devices are listed.
