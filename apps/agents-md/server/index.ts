@@ -3,7 +3,7 @@
 // agent tools read them (`core/client/src/agent_files.rs`): the One App on a computer, and `one serve run` on a headless
 // server, ask `files` every minute.
 import { parse } from "yaml";
-import { defineApp, mutation, query, RefusedError, type CallContext, type Env, type ObjectSchema } from "one";
+import { defineApp, mutation, onHook, query, RefusedError, type CallContext, type Env, type ObjectSchema } from "one";
 
 type Kind = "agentsmd" | "skill" | "skill_removed";
 
@@ -188,6 +188,48 @@ export const files = query({
     };
     const hash = await sha256(stable(current));
     return args.have === hash ? { hash } : { ...current, hash };
+  },
+});
+
+const HEADER =
+  "<!-- AGENTS.md in the One App keeps this the same on every device: change it with agents-md_set (`one agents-md set`), and add a skill for every agent with agents-md_skill_set. Edited here, it stays on this device and stops updating for every tool linked to it. -->";
+const SKILL_MARKER =
+  "This skill is kept the same on every device. Change it with agents-md_skill_set; delete this file to take the folder over.\n";
+const underComment = (text: string) =>
+  text.startsWith("<!--") && text.includes("-->") ? text.slice(text.indexOf("-->") + 3).trim() : text.trim();
+
+export const agentFiles = onHook({
+  hook: "agent_files",
+  handler(_about, env: Env<"DB">) {
+    const all = records(env);
+    const { text, skills } = state(all);
+    return {
+      files: text
+        ? [
+            {
+              path: ".agents/AGENTS.md",
+              content: `${HEADER}\n\n${underComment(text)}\n`,
+              revisions: all.filter((r) => r.kind === "agentsmd").map((r) => String(r.data.text ?? "")),
+              links: [
+                "$CODEX_HOME/AGENTS.md",
+                ".config/amp/AGENTS.md",
+                ".config/opencode/AGENTS.md",
+                "$CLAUDE_CONFIG_DIR/CLAUDE.md",
+                ".fx/AGENTS.md",
+                ".gemini/AGENTS.md",
+              ],
+            },
+          ]
+        : [],
+      skills: {
+        mark: ".synced-one-agents",
+        marker: SKILL_MARKER,
+        match: "exists",
+        takeover: [".synced-one"],
+        roots: ["claude", "agents", "gemini"],
+        skills: Object.fromEntries(skills),
+      },
+    };
   },
 });
 
