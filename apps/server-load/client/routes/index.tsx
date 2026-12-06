@@ -189,6 +189,7 @@ function PowerView(props: { power: Power }) {
   )
 }
 
+export const entrypoint = true;
 export const description = "Every device, how busy it is now: its memory, CPU, GPU and disk, the containers it hosts, and whether it's on its charger";
 
 export default function DeviceActivity(_props: RouteSectionProps) {

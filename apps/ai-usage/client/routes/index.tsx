@@ -179,6 +179,7 @@ function Plans(props: { usage: Awaited<ReturnType<typeof status>> }) {
   )
 }
 
+export const entrypoint = true;
 export const description = "Every AI plan, metered: what's left, when each window resets, and whether the pace lasts";
 export const args = {
   type: "object",

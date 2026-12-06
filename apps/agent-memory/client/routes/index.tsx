@@ -69,6 +69,7 @@ function Lines(props: { lines: Memory[] }) {
   return <For each={props.lines} keyed={(line) => `${line.lo}-${line.hi}`}>{(line) => <Line line={line()} />}</For>
 }
 
+export const entrypoint = true;
 export const description = "What agents remember, as they read it when they wake: recent memories word for word, older ones as summaries";
 
 export default function AgentMemory(_props: RouteSectionProps) {
