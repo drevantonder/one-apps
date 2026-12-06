@@ -1,5 +1,5 @@
 // What AI Gateway tells the owners of a day's Cloudflare neurons, in every interleaving:
-// `bun tooling/explore/explore.ts apps/ai-gateway/v8/checks/neurons.ts` (in the-one-app, which has the model checker).
+// `bun tooling/explore/explore.ts apps/ai-gateway/checks/neurons.ts` (in the-one-app, which has the model checker).
 //
 // Three apps use neurons at once against a lowered limit (`Usage.count`, over an in-memory SQLite for its database), and a
 // server may stop at any step, as it does between a day's count being kept and the notification being sent. After each
@@ -8,7 +8,7 @@
 // when the total passed the limit, naming the app that used the most.
 import { Database } from "bun:sqlite";
 import type { SqlStorage, Subject } from "one";
-import { ask, type Scenario } from "../../../../tooling/explore/explore.ts";
+import { ask, type Scenario } from "../../../tooling/explore/explore.ts";
 import { MIGRATIONS, Usage } from "../server/usage.ts";
 
 const limit = 10;

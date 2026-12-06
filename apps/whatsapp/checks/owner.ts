@@ -1,5 +1,5 @@
 // A link runs on one device at a time, in every interleaving:
-// `bun tooling/explore/explore.ts apps/whatsapp/v8/checks/owner.ts` (in the-one-app, which has the model checker).
+// `bun tooling/explore/explore.ts apps/whatsapp/checks/owner.ts` (in the-one-app, which has the model checker).
 //
 // The real `Links` (`server/links.ts`) runs over an in-memory SQLite for its database and fakes of the Vault and the
 // app's artifact where each call is one step, so the environment may stop a request at any step, as it does a server
@@ -13,7 +13,7 @@
 //   no session, no messages and no row that starts it.
 import { Database } from "bun:sqlite";
 import type { SqlStorage } from "one";
-import { ask, type Scenario } from "../../../../tooling/explore/explore.ts";
+import { ask, type Scenario } from "../../../tooling/explore/explore.ts";
 import { Links, MIGRATIONS, type Ports } from "../server/links.ts";
 import * as rules from "../server/rules.ts";
 

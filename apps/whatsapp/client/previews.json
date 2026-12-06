@@ -1,47 +1,33 @@
 {
-  "Add Account": {
-    "page": "client/sign-in.html",
-    "answers": {
-      "whatsapp_devices": {
-        "devices": [
-          "Sam's Mac",
-          "home-server"
-        ]
-      }
-    }
-  },
-  "Linking": {
-    "like": "Add Account",
-    "taps": [
-      "Link Account"
-    ],
-    "answers": {
-      "whatsapp_sign_in": {},
-      "whatsapp_pairing": {
-        "state": "pairing",
-        "qr": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA4IDgiIHNoYXBlLXJlbmRlcmluZz0iY3Jpc3BFZGdlcyI+PHBhdGggZD0iTTAgMGgzdjNIMHpNNSAwaDN2M0g1ek0wIDVoM3YzSDB6TTQgNGgxdjFINHpNNiA1aDF2Mkg2ek00IDZoMXYxSDR6Ii8+PC9zdmc+",
-        "code": "KX4R-9P2M"
-      }
-    }
-  },
-  "Linked account": {
-    "page": "client/sign-in.html#account&account=%2B61400000000",
-    "answers": {
-      "whatsapp_account": {
-        "account": {
-          "account": "+61400000000",
-          "device": "home-server",
-          "ok": true,
-          "state": "unlinked",
-          "since": 1767218400000,
-          "why": "unlinked on the phone"
-        }
-      },
-      "whatsapp_devices": {
-        "devices": [
-          "home-server"
-        ]
-      }
-    }
+ "Add Account": {
+  "page": "client/index.html",
+  "answers": {
+   "whatsapp_devices": {
+    "devices": [
+     "Sam's Mac",
+     "home-server"
+    ]
+   }
   }
+ },
+ "Linked account": {
+  "page": "client/index.html#/%2B61400000000",
+  "answers": {
+   "whatsapp_account": {
+    "account": {
+     "account": "+61400000000",
+     "device": "home-server",
+     "ok": true,
+     "state": "unlinked",
+     "since": 1767218400000,
+     "why": "unlinked on the phone"
+    }
+   },
+   "whatsapp_devices": {
+    "devices": [
+     "home-server"
+    ]
+   }
+  }
+ }
 }

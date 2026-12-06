@@ -1,5 +1,0 @@
-{
-  "exports": {
-    "./gateway": "./gateway.tsx"
-  }
-}
