@@ -295,7 +295,7 @@ export const makeAvd = mutation({
     const image = `system-images;${ANDROID};${TAG};${await abi(env)}`;
     await run_(
       env,
-      `echo no | ${q(`${home}/cmdline-tools/latest/bin/avdmanager`)} create avd --name ${q(args.id)} --package ${q(image)} --device pixel_8 --path ${q(`${avdHome(env)}/${args.id}.avd`)}`,
+      `mkdir -p ${q(avdHome(env))} && echo no | ${q(`${home}/cmdline-tools/latest/bin/avdmanager`)} create avd --name ${q(args.id)} --package ${q(image)} --device pixel_8 --path ${q(`${avdHome(env)}/${args.id}.avd`)}`,
       120,
       "avdmanager",
     );
