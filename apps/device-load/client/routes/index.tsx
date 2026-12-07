@@ -1,4 +1,4 @@
-// Device Activity: each device with its memory, CPU, GPU and disk, and the containers it hosts below, then each that
+// Device Load: each device with its memory, CPU, GPU and disk, and the containers it hosts below, then each that
 // says whether it's on its charger, as a phone does. The devices fill the room: more columns where there's more of it.
 // Asked again every 5 seconds while it can be seen.
 import { createMemo, Errored, For, Loading, onCleanup, refresh, Show } from "solid-js";
@@ -33,7 +33,7 @@ interface Space {
   total: number
 }
 
-/** A device, as `server-load_now` answers it: its memory, CPU and GPU every 5 seconds, disk and containers. */
+/** A device, as `device-load_now` answers it: its memory, CPU and GPU every 5 seconds, disk and containers. */
 interface Device {
   device: string
   name: string
@@ -48,7 +48,7 @@ interface Device {
   containers: { name: string; kind?: string; memory?: Space }[]
 }
 
-/** A device that says whether it's on its charger, as `server-load_now` answers it. */
+/** A device that says whether it's on its charger, as `device-load_now` answers it. */
 interface Power {
   device: string
   name: string | null
@@ -192,7 +192,7 @@ function PowerView(props: { power: Power }) {
 export const entrypoint = true;
 export const description = "Every device, how busy it is now: its memory, CPU, GPU and disk, the containers it hosts, and whether it's on its charger";
 
-export default function DeviceActivity(_props: RouteSectionProps) {
+export default function DeviceLoad(_props: RouteSectionProps) {
   const answer = createMemo(() => now({}));
   const devices = () => answer().devices as Device[];
   const power = () => answer().power as Power[];
@@ -200,7 +200,7 @@ export default function DeviceActivity(_props: RouteSectionProps) {
   const every = setInterval(() => visible() && refresh(answer), 5000);
   onCleanup(() => clearInterval(every));
   return (
-    <Screen heading="Device Activity">
+    <Screen heading="Device Load">
       <Errored fallback={(error, reset) => <Problem heading="Couldn't measure your devices" text={error() as Error} action={<Button variant="outline" onPress={reset}>Try Again</Button>} />}>
         <Loading fallback={<Spinner delay />}>
           <Show when={devices().length || power().length} fallback={<Empty>No device is measured yet</Empty>}>

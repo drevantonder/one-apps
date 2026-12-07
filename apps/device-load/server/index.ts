@@ -1,12 +1,10 @@
-// Server Load: how busy a person's computers and the network's servers are, each as it says itself (the device's own
-// tool `load_now`, which the One App on a computer and `one` on a server answer), and whether a device is on its
-// charger, as it says with `power`; said in words, and shown as the app Device Activity and its widget.
+// Device Load: live CPU, GPU, memory, disk and container metrics for each of a person's computers (via each device's
+// `load_now` tool) plus charger state (`device.power` / `power`), shown as the Device Load app and Home Screen widget.
 //
-// A device is asked for its meter when someone asks, all at once, and one that doesn't answer in `ASKED_MS` is listed
-// with its last reading. A reading is kept in the database only every ten minutes, by the schedule, so a device that's
-// off is listed with when it last answered, and a server that starts again knows each device's last: a write for each
-// reading kept a transaction in the bucket for each, about 8,000 a day (4 Dec). Asking only reads.
-import { defineApp, mutation, onEvent, query, RefusedError, schedule, type Env, type JsonObject, type ObjectSchema } from "one";
+// Online devices are queried in parallel (falling back to the last cached reading if one times out within `ASKED_MS`);
+// offline devices and their `seen` timestamps come directly from `env.DEVICES.list({ user })` (the same edge presence
+// data Sign-In uses), never from cached readings.
+import { defineApp, mutation, onEvent, query, RefusedError, schedule, type CallContext, type Env, type JsonObject, type ObjectSchema } from "one";
 import { layout } from "./widget.ts";
 
 // How long a device has to answer.
@@ -124,18 +122,22 @@ async function measure(env: Env<"DEVICES">, device: { id: string; name: string |
   }
 }
 
-// Every device of the caller's, or the one named `only` (by name or key): what it says now, and for one that's off, when
-// it last said, as Task Manager and Activity Monitor show the device they run on and a person doesn't wonder where one went.
-async function devices(env: Env<"DB" | "DEVICES">, only?: string): Promise<Reading[]> {
+function userOf(ctx: CallContext): `users/${string}` | undefined {
+  return ctx.subject?.startsWith("users/") ? (ctx.subject as `users/${string}`) : undefined;
+}
+
+// Lists each of the caller's metered devices (or just `only` by name/key): live readings for online devices,
+// and offline devices with their `lastSeen` from edge presence (the same source Sign-In uses).
+async function devices(env: Env<"DB" | "DEVICES">, ctx: CallContext, only?: string): Promise<Reading[]> {
   const matches = (key: string, name: string | null) => only === undefined || only === key || (name ?? "").toLowerCase() === only.toLowerCase();
-  // Only a computer or a server has a meter (`load_now`): a phone or a browser isn't asked, nor waited on.
-  const on = (await env.DEVICES.list()).filter((d) => d.online && METERED.has(d.os) && matches(d.id, d.name));
+  const user = userOf(ctx);
+  // Only computers have a meter (`load_now`): phones and browsers are excluded.
+  const all = (await env.DEVICES.list(user ? { user } : undefined)).filter((d) => METERED.has(d.os) && matches(d.id, d.name));
   const kept = stored(env);
-  const keys = new Set(on.map((d) => d.id));
-  const live = await Promise.all(on.map((d) => measure(env, d, kept.get(d.id))));
-  const off: Reading[] = [...kept]
-    .filter(([key, s]) => !keys.has(key) && matches(key, s.name))
-    .map(([key, s]) => ({ device: key, name: s.name, problem: "It's off.", seen: s.at }));
+  const live = await Promise.all(all.filter((d) => d.online).map((d) => measure(env, d, kept.get(d.id))));
+  const off: Reading[] = all
+    .filter((d) => !d.online)
+    .map((d) => ({ device: d.id, name: d.name, os: d.os, problem: "It's off.", ...(d.lastSeen != null && { seen: d.lastSeen }) }));
   return withoutDevices([...live, ...off]).sort((a, b) => (a.name ?? "").toLowerCase().localeCompare((b.name ?? "").toLowerCase()));
 }
 
@@ -183,7 +185,7 @@ export const now = query({
     },
     required: ["devices", "power"],
   },
-  handler: async (args, env: Env<"DB" | "DEVICES">) => ({ devices: await devices(env, args.device), power: power(env) }),
+  handler: async (args, env: Env<"DB" | "DEVICES">, ctx) => ({ devices: await devices(env, ctx, args.device), power: power(env) }),
 });
 
 function recordPower(env: Env<"DB">, device: string, name: string | null, charging: boolean): number {
@@ -235,18 +237,24 @@ export const power_ = mutation({
 
 export const widget = query({
   maxAge: 60,
-  description: "Device Activity's widget, as a layout: how busy each device is, at a glance",
+  description: "Device Load's widget, as a layout: how busy each device is, at a glance",
   args: { type: "object", properties: { size: { type: "string", enum: ["2x2", "4x2", "4x4"] } } },
   returns: { type: "object", properties: { part: { type: "string" } }, required: ["part"] },
-  handler: async (args, env: Env<"DB" | "DEVICES">) => layout(await devices(env), args.size ?? "4x4"),
+  handler: async (args, env: Env<"DB" | "DEVICES">, ctx) => layout(await devices(env, ctx), args.size ?? "4x4"),
 });
 
-/** Keeps each device's reading in the database every ten minutes, for one that's off to be listed with when it last answered. */
+/** Caches each online computer's latest reading every 10 minutes (used as fallback if a live query times out) and prunes removed devices. */
 export const keep = schedule({
   cron: "*/10 * * * *",
   description: "Keeps each device's last reading",
-  async handler(env: Env<"DB" | "DEVICES">) {
-    const on = (await env.DEVICES.list()).filter((d) => d.online);
+  async handler(env: Env<"DB" | "DEVICES">, ctx: CallContext) {
+    const user = userOf(ctx);
+    const all = await env.DEVICES.list(user ? { user } : undefined);
+    const known = new Set(all.map((d) => d.id));
+    for (const row of env.DB.sql.exec<{ device: string }>("select device from readings").toArray()) {
+      if (!known.has(row.device)) env.DB.sql.exec("delete from readings where device = ?", row.device);
+    }
+    const on = all.filter((d) => d.online && METERED.has(d.os));
     await Promise.all(
       on.map(async (device) => {
         const measured = await ask(env, device).catch(() => null);
@@ -261,8 +269,8 @@ export const keep = schedule({
 });
 
 export const app = defineApp({
-  name: "server-load",
-  title: "Device Activity",
+  name: "device-load",
+  title: "Device Load",
   subtitle: "How busy your devices are",
   about:
     "See each device's memory, CPU, GPU and disk at a glance, with a widget for your Home Screen. Your AI uses it to pick a device with room for heavy work.",
@@ -270,8 +278,8 @@ export const app = defineApp({
   icon: "client/icon.svg",
   migrations: [
     "create table power (device text primary key, name text, charging integer not null, since integer not null)",
-    // Each device's last reading, by its device key, with its name, so one that's off is still listed.
+    // Cached last reading per device, used as a fallback if an online device temporarily times out.
     "create table readings (device text primary key, name text, at integer not null, reading text not null)",
   ],
-  widgets: [{ name: "Device Activity", query: widget, sizes: ["4x4", "4x2", "2x2"] }],
+  widgets: [{ name: "Device Load", query: widget, sizes: ["4x4", "4x2", "2x2"] }],
 });

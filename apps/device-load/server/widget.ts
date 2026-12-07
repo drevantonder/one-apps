@@ -1,4 +1,4 @@
-// Device Activity's widget: a header of column labels, then a row for each device, with its icon and its system's logo,
+// Device Load's widget: a header of column labels, then a row for each device, with its icon and its system's logo,
 // its name, a ring for its memory, lines for its CPU and GPU and a bar for its disk, in columns that line up. The small
 // one is each device's memory and disk, and the large one has a line under each name, the containers a device hosts, and
 // what needs looking at.
