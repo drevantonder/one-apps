@@ -1,0 +1,4 @@
+{
+  "extends": "../../../../the-one-app/core/ui/tsconfig.app.json",
+  "include": ["**/*"]
+}
