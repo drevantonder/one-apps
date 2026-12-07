@@ -75,5 +75,5 @@ An app asks a model by requiring this app, and names the model it was written fo
   Cloudflare's response says it used, or else from a decision model's input tokens at the rate Cloudflare publishes
   for it, and the first time a day's total passes 10,000 it notifies the network's owners, once a day, saying which app
   used the most.
-- Each completion is a span in GreptimeDB (`chat <model>`), and its tokens and cost, where the provider says,
+- Each completion is a span in the network's telemetry (`chat <model>`), and its tokens and cost, where the provider says,
   are AI Gateway's spending there (`gen_ai.client.token.usage`, `gen_ai.client.cost`).

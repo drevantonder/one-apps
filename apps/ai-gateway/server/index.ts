@@ -430,11 +430,11 @@ function failure(status: number | null, why: string): Error {
   return new Error(why);
 }
 
-// What GreptimeDB keeps: names, sizes and outcomes, never what was asked or answered.
+// What telemetry keeps: names, sizes and outcomes, never what was asked or answered.
 const record = (env: Env<"TELEMETRY">, records: Parameters<Env<"TELEMETRY">["TELEMETRY"]["record"]>[0]) => env.TELEMETRY.record(records);
 
 // What a model said it used: its tokens in and out, and what it cost where the endpoint says, as OpenRouter's does.
-// They're what AI Gateway spent, in GreptimeDB.
+// They're what AI Gateway spent, in telemetry.
 async function spent(env: Env<"TELEMETRY">, attributes: Record<string, string>, usage: Json | undefined) {
   if (typeof usage !== "object" || usage === null) return;
   const records: { name: string; attributes: Record<string, string>; value: number }[] = [];
