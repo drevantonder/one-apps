@@ -1,9 +1,9 @@
 // Messenger: the user's Facebook Messenger, read and sent through messenger.com in a Chrome browser. Each account is a
-// Chrome profile of its person's (Personal, Work) signed in to messenger.com, which Chrome Profiles keeps in their Vault
+// Chrome profile of its person's (Personal, Work) signed in to messenger.com, which Chrome keeps in their Vault
 // as it keeps every site's, so nothing of the sign-in is kept here: this app's rows only say which profiles are its
 // accounts, and why one needs signing in again.
 //
-// A command opens a browser on the account's profile as it was last saved (`chrome-profiles`' `open`, a throwaway that's
+// A command opens a browser on the account's profile as it was last saved (Chrome's `open` with a `profile`, a throwaway that's
 // never saved back: it only reads), and reads or acts in messenger.com's page as Chrome's tools do, running
 // `server/page.js`'s functions in it and clicking and typing as a person does. The browser stays open for the next
 // command, and Chrome stops it once nobody has used it for a while. Where it runs is Chrome's choice: hidden on its
@@ -18,8 +18,7 @@ export const app = defineApp({
   category: "Connectors",
   icon: "icon.png",
   requires: {
-    chrome: "to read Messenger in a browser",
-    "chrome-profiles": "to keep your Messenger sign-in as your Chrome profiles are kept",
+    chrome: "to read Messenger in a browser, and to keep your Messenger sign-in as your Chrome profiles are kept",
     notifications: "to tell you when Messenger signs an account out",
   },
   // An account is a row, kept while it's signed in: `why` is set while it needs signing in again.
@@ -88,7 +87,7 @@ const type = (env: Env<"APPS">, browser: string, target: string, text: string) =
 async function browse<T>(env: Dependencies, want: string | undefined, run: (browser: string) => Promise<T>): Promise<T> {
   const name = account(env, want);
   const browser = session(name);
-  await env.APPS.call("chrome-profiles", "open", { profile: name, session: browser, description: "Reading Messenger", url: HOME, save: false });
+  await env.APPS.call("chrome", "open", { profile: name, session: browser, description: "Reading Messenger", url: HOME, save: false });
   await navigate(env, browser);
   try {
     const answer = await run(browser);
@@ -344,9 +343,9 @@ export const sign_in = mutation({
   },
   handler: async (args, env: Dependencies) => {
     const name = args.account?.trim() || names(env)[0] || "Personal";
-    const { profiles } = await env.APPS.call<{ profiles: { profile: string }[] }>("chrome-profiles", "list");
-    if (!profiles.some((p) => p.profile === name)) await env.APPS.call("chrome-profiles", "create", { name });
-    const updating = await env.APPS.call<{ then: string }>("chrome-profiles", "update", { profile: name, url: HOME });
+    const { profiles } = await env.APPS.call<{ profiles: { profile: string }[] }>("chrome", "profiles");
+    if (!profiles.some((p) => p.profile === name)) await env.APPS.call("chrome", "create_profile", { name });
+    const updating = await env.APPS.call<{ then: string }>("chrome", "update_profile", { profile: name, url: HOME });
     // It needs signing in until their chats show, as a read finds.
     env.DB.sql.exec(
       "insert into accounts (name, why, at) values (?, ?, ?) on conflict (name) do update set why = excluded.why",
