@@ -6,7 +6,7 @@
 //
 // idb's companion, from idb's own release, pinned here and checked, and its CLI, in a Python of its own made with
 // uv, are installed the first time, in this app's folder on the Mac.
-import { defineApp, mutation, onHook, query, RefusedError, schedule, type CallContext, type Env, type JsonObject } from "one";
+import { defineApp, fn, mutation, onHook, query, RefusedError, schedule, type CallContext, type Env, type JsonObject } from "one";
 import { ask, failedSchema, machines as discover, said, stopUnused, type About, type Machine as Base } from "../../containers/server/machines.ts";
 
 export const app = defineApp({
@@ -270,10 +270,11 @@ export const deleteDevice = mutation({
 });
 
 /** Its screen, as a PNG in its own pixels, put in this app's artifact as `key`. */
-export const screenshot = mutation({
+export const screenshot = fn({
   internal: true,
+  placement: "device",
   args: { type: "object", required: ["udid", "key"], properties: { udid: { type: "string" }, key: { type: "string" }, folder: { type: "string" } } },
-  handler: async (args, env: Env<"SHELL" | "FILES" | "BLOBS">) => {
+  run: async (args, env: Env<"SHELL" | "FILES" | "BLOBS">) => {
     const file = `${args.folder ?? env.FILES.folder}/shot-${args.udid}.png`;
     await simctl(env, ["io", args.udid, "screenshot", "--type=png", file], 30);
     const { body } = await env.FILES.read(file);
@@ -314,10 +315,11 @@ export const openOnMac = mutation({
 });
 
 /** An app built for the simulator, its .app zipped: the blob `key` of this app's artifact, or by its `url`. */
-export const installApp = mutation({
+export const installApp = fn({
   internal: true,
+  placement: "device",
   args: { type: "object", required: ["udid"], properties: { udid: { type: "string" }, key: { type: "string" }, url: { type: "string" }, folder: { type: "string" } } },
-  handler: async (args, env: Env<"SHELL" | "FILES" | "BLOBS">) => {
+  run: async (args, env: Env<"SHELL" | "FILES" | "BLOBS">) => {
     const work = `${args.folder ?? env.FILES.folder}/install-${crypto.randomUUID()}`;
     try {
       await sh(env, `mkdir -p ${q(work)}`);

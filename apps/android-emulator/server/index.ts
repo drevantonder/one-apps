@@ -8,7 +8,7 @@
 // The emulator's own network gives a phone's apps the machine's 127.0.0.1 at 10.0.2.2, with no way not to. So each
 // runs in a network of its own (pasta), reaching the internet as the machine does but nothing on its 127.0.0.1, which
 // takes in only the phone's console and adb ports.
-import { defineApp, mutation, onHook, query, RefusedError, schedule, type CallContext, type Env, type JsonObject } from "one";
+import { defineApp, fn, mutation, onHook, query, RefusedError, schedule, type CallContext, type Env, type JsonObject } from "one";
 import { ask, failedSchema, machines as discover, said, stopUnused, type About, type Machine as Base } from "../../containers/server/machines.ts";
 
 export const app = defineApp({
@@ -413,10 +413,11 @@ export const chromeFirstRun = mutation({
 });
 
 /** A PNG of the phone's screen, by Android's `screencap`, put in this app's artifact as `key`. */
-export const screenshot = mutation({
+export const screenshot = fn({
   internal: true,
+  placement: "device",
   args: { type: "object", required: ["id", "key"], properties: { id: { type: "string" }, key: { type: "string" }, folder: { type: "string" } } },
-  handler: async (args, env: Env<"SHELL" | "FILES" | "BLOBS">) => {
+  run: async (args, env: Env<"SHELL" | "FILES" | "BLOBS">) => {
     const home = await sdk(env, args.folder);
     const file = `${args.folder ?? env.FILES.folder}/shot-${args.key.split("/").pop()}.png`;
     const ran = await run(env, `${q(`${home}/platform-tools/adb`)} -s ${q(await serial(env, args.id))} exec-out screencap -p >${q(file)}`, 15, home, args.folder);
@@ -429,10 +430,11 @@ export const screenshot = mutation({
 });
 
 /** Installs an APK, from the blob `key` of this app's artifact or by its URL, granting what it asks for. */
-export const installApk = mutation({
+export const installApk = fn({
   internal: true,
+  placement: "device",
   args: { type: "object", required: ["id"], properties: { id: { type: "string" }, key: { type: "string" }, url: { type: "string" }, folder: { type: "string" } } },
-  handler: async (args, env: Env<"SHELL" | "FILES" | "BLOBS">) => {
+  run: async (args, env: Env<"SHELL" | "FILES" | "BLOBS">) => {
     const file = `${args.folder ?? env.FILES.folder}/install-${crypto.randomUUID()}.apk`;
     try {
       if (args.key !== undefined) {
