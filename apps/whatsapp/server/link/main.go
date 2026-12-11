@@ -36,7 +36,9 @@ import (
 
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -65,6 +67,7 @@ type whatsApp interface {
 	GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	PairPhone(ctx context.Context, phone string, showPushNotification bool, clientType whatsmeow.PairClientType, clientDisplayName string) (string, error)
 	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	SendAppState(ctx context.Context, patch appstate.PatchInfo) error
 	IsOnWhatsApp(ctx context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error)
 	GetGroupInfo(ctx context.Context, jid types.JID) (*types.GroupInfo, error)
 	ParseWebMessage(chatJID types.JID, webMsg *waWeb.WebMessageInfo) (*events.Message, error)
@@ -81,10 +84,15 @@ type link struct {
 }
 
 type command struct {
-	Do    string `json:"do"`
-	Phone string `json:"phone"`
-	To    string `json:"to"`
-	Text  string `json:"text"`
+	Do     string `json:"do"`
+	Phone  string `json:"phone"`
+	To     string `json:"to"`
+	Text   string `json:"text"`
+	Chat   string `json:"chat"`
+	ID     string `json:"id"`
+	Sender string `json:"sender"`
+	FromMe bool   `json:"from_me"`
+	Time   int64  `json:"time"`
 }
 
 func main() {
@@ -276,6 +284,8 @@ func (l *link) do(c command) (any, error) {
 		return l.pair(ctx, c.Phone)
 	case "send":
 		return l.send(ctx, c.To, c.Text)
+	case "delete":
+		return l.deleteForMe(ctx, c)
 	case "state":
 		account := ""
 		if l.device.ID != nil {
@@ -377,6 +387,36 @@ func (l *link) send(ctx context.Context, to, text string) (any, error) {
 	sent.ChatName = l.name(ctx, sent.Chat, "")
 	emit(map[string]any{"event": "messages", "messages": []stored{sent}})
 	return map[string]any{"chat": sent.Chat, "name": sent.ChatName}, nil
+}
+
+// deleteForMe deletes one message from the account's own chats, as Delete for me does: an app state change the phone
+// and the other linked devices follow. Nobody else's copy is touched, and it can't be taken back.
+func (l *link) deleteForMe(ctx context.Context, c command) (any, error) {
+	if l.device.ID == nil {
+		return nil, errors.New("nothing is linked")
+	}
+	chat, err := types.ParseJID(c.Chat)
+	if err != nil || c.ID == "" {
+		return nil, errors.New("give the message's chat and id")
+	}
+	fromMe, sender := "0", "0"
+	if c.FromMe {
+		fromMe = "1"
+	}
+	// A message in a group says who sent it; in a private chat the chat says it.
+	if chat.Server == types.GroupServer && !c.FromMe {
+		sender = c.Sender
+	}
+	return "deleted", l.client.SendAppState(ctx, appstate.PatchInfo{
+		Type: appstate.WAPatchRegularHigh,
+		Mutations: []appstate.MutationInfo{{
+			Index:   []string{appstate.IndexDeleteMessageForMe, chat.String(), c.ID, fromMe, sender},
+			Version: 3,
+			Value: &waSyncAction.SyncActionValue{
+				DeleteMessageForMeAction: &waSyncAction.DeleteMessageForMeAction{DeleteMedia: proto.Bool(false), MessageTimestamp: proto.Int64(c.Time)},
+			},
+		}},
+	})
 }
 
 func (l *link) resolve(ctx context.Context, to string) (types.JID, error) {

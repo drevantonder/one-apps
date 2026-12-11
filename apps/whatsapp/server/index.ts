@@ -76,6 +76,7 @@ const TIME = { type: "integer", description: "When, in milliseconds since 1970" 
 const MESSAGE = {
   type: "object",
   properties: {
+    id: { type: "string", description: "Its id, for whatsapp_delete_message" },
     time: TIME,
     from: { type: "string", description: "Who sent it, or You for the user" },
     chat: { type: "string", description: "With search: the chat it's in" },
@@ -572,6 +573,7 @@ function find_(env: Env<"DB">, account: string, want: string) {
 const page = (args: { limit?: number; skip?: number }) => ({ limit: Math.max(1, args.limit ?? 30), skip: Math.max(0, args.skip ?? 0) });
 
 type Stored = {
+  id: string;
   chat: string;
   sender: string;
   sender_name: string | null;
@@ -581,7 +583,7 @@ type Stored = {
 };
 
 // A message as the tools give it: when, from whom (You for the user), and what.
-const message = (names: Map<string, string>, m: Stored) => ({ time: m.time * 1000, from: m.from_me === 1 ? "You" : nameOf(names, m.sender, m.sender_name), text: m.text });
+const message = (names: Map<string, string>, m: Stored) => ({ id: m.id, time: m.time * 1000, from: m.from_me === 1 ? "You" : nameOf(names, m.sender, m.sender_name), text: m.text });
 
 function messages(env: Env<"DB">, account: string, jid: string | null, text: string | null, limit: number, skip: number): Stored[] {
   const like = text === null ? null : "%" + text.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
@@ -880,6 +882,26 @@ export const send = mutation({
     const to = "none" in found ? args.chat.trim() : found.jid;
     const sent = await ask(env, running(env, account), { do: "send", to, text: args.text });
     return { to: sent.name as string };
+  },
+});
+
+export const delete_message = mutation({
+  description:
+    "Delete one message from the user's own WhatsApp, as Delete for me does: it goes from their phone and linked devices and from what's kept here, and can't be taken back. Nobody else's copy is touched, and it isn't reported: WhatsApp's linked-device protocol has no report. Only a message the user asked to delete. The message is named by its id, as whatsapp_read and whatsapp_search give it, in its chat, so it's never another. Needs the device holding the link to be up.",
+  args: {
+    type: "object",
+    required: ["chat", "id"],
+    properties: { account: ACCOUNT, chat: { type: "string", description: CHAT }, id: { type: "string", description: "the message's id, as whatsapp_read gives it" } },
+  },
+  returns: { type: "object", properties: { chat: { type: "string", description: "The chat it was deleted from, by name" } }, required: ["chat"] },
+  handler: async (args, env: Dependencies) => {
+    const account = accountOf(env, args.account);
+    const { jid, name } = find_(env, account, args.chat);
+    const stored = env.DB.sql.exec<Stored>("select * from messages where account = ? and chat = ? and id = ?", account, jid, args.id).toArray()[0];
+    if (!stored) throw new RefusedError(`${name} has no message with id ${JSON.stringify(args.id)}: whatsapp_read gives each message's id.`);
+    await ask(env, running(env, account), { do: "delete", chat: jid, id: stored.id, sender: stored.sender, from_me: stored.from_me === 1, time: stored.time });
+    env.DB.sql.exec("delete from messages where account = ? and chat = ? and id = ?", account, jid, args.id);
+    return { chat: name };
   },
 });
 

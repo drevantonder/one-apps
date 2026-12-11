@@ -19,6 +19,9 @@ devices. `accounts` lists them; the other tools take `account`, the first by def
 - `sign_in` links an account: it gives a QR code for the user to scan on their phone (WhatsApp > Settings > Linked
   devices > Link a device), or with `phone`, a code to type there instead. The user does this; never pretend to.
   `pairing` then says whether it linked, or the codes ran out first. Chats arrive over the next few minutes.
+- `delete_message` deletes one message from the user's own WhatsApp (Delete for me), named by the `id` that `read` and
+  `search` give: from their phone and linked devices, and from what's kept here, and it can't be taken back. WhatsApp's
+  linked-device protocol has no report, so a message can't be reported as junk from here: the user does it on the phone.
 - `status` says whether each account is connected, and why not. `move` moves a link to another device that runs
   WhatsApp (`devices` lists them) without linking again, even when the one it's on is off. `sign_out` unlinks one
   and deletes its messages: only when the user asks.
