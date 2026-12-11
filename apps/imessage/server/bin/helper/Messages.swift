@@ -1,3 +1,4 @@
+import ApplicationServices
 import Contacts
 import CoreServices
 import Foundation
@@ -47,9 +48,68 @@ enum MessagesPart {
             let chat = try find(input.text("to"), in: chats)
             try tell("chat", chat.guid, input.text("text"))
             return "Sent to \(chat.name)."
+        case "delete_message":
+            let chat = try find(input.text("chat"), in: chats)
+            return try deleteMessage(in: chat, db: db, text: input.text("text"), time: input.date("time")?.date, dryRun: input.bool("dry_run") == true)
+        case "report_junk":
+            return try reportJunk(find(input.text("chat"), in: chats), dryRun: input.bool("dry_run") == true)
         default:
             throw Refusal("imessage has no function \(function)")
         }
+    }
+
+    /// Deletes the one message of `chat` that says `text` (and came at `time`, where several say it), in Messages' window.
+    /// It's refused unless Messages' database and its window each have exactly one such message, so it's never another.
+    private static func deleteMessage(in chat: Chat, db: ChatDB, text: String, time: Date?, dryRun: Bool) throws -> String {
+        let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let same = try db.messages(in: chat.rows, matching: said, since: nil, limit: 1000, skip: 0)
+            .filter { m in m.text == said && (time.map { abs(m.time.timeIntervalSince($0)) < 1 } ?? true) }
+        guard same.count == 1 else {
+            throw Refusal(same.isEmpty
+                ? "\(chat.name) has no message that says exactly that\(time == nil ? "" : " at that time"): imessage_read gives each one's text and time."
+                : "\(same.count) messages in \(chat.name) say exactly that: give time, as imessage_read gives it, for the one.")
+        }
+        let window = try MessagesWindow.window()
+        try MessagesWindow.open(chat.name, in: window)
+        guard let found = MessagesWindow.waiting({ MessagesWindow.messages(saying: said, in: window).nilIfEmpty }) else {
+            throw Refusal("Messages' window doesn't show that message in \(chat.name): it may be too far back to be loaded. Scroll up to it there, and ask again.")
+        }
+        guard found.count == 1 else {
+            throw Refusal("Messages' window shows \(found.count) messages in \(chat.name) that say that, and can't tell them apart, so none was deleted.")
+        }
+        try found[0].element.perform(found[0].delete)
+        guard let sheet = MessagesWindow.sheet(in: window) else { throw Refusal("Messages didn't ask to confirm, so nothing was deleted.") }
+        if dryRun {
+            try MessagesWindow.press("Cancel", in: sheet)
+            return "It's the one message in \(chat.name), and Messages offers to delete it. Nothing was deleted."
+        }
+        try MessagesWindow.press("Delete", in: sheet)
+        guard MessagesWindow.waiting({ MessagesWindow.messages(saying: said, in: window).isEmpty ? true : nil }) != nil else {
+            throw Refusal("Messages still shows the message in \(chat.name): it may not have been deleted.")
+        }
+        return "Deleted the message from \(chat.name)."
+    }
+
+    /// Reports `chat` as junk, as Messages' Report Junk button does for a chat from someone who isn't in Contacts: Messages
+    /// deletes the chat and tells Apple. A text message (SMS) has no such button, so it's refused.
+    private static func reportJunk(_ chat: Chat, dryRun: Bool) throws -> String {
+        let window = try MessagesWindow.window()
+        try MessagesWindow.open(chat.name, in: window)
+        let buttons = MessagesWindow.waiting {
+            window.all.filter { ($0.role == kAXButtonRole || $0.role == "AXLink") && ($0.title + $0.label).localizedCaseInsensitiveContains("Report Junk") }.nilIfEmpty
+        }
+        guard let button = buttons, button.count == 1 else {
+            throw Refusal("Messages offers no Report Junk for \(chat.name): it does only for an iMessage from someone who isn't in Contacts. " +
+                          "A text message (SMS) isn't reported to Apple: the carrier takes it, forwarded to 7726.")
+        }
+        try button[0].perform(kAXPressAction)
+        guard let sheet = MessagesWindow.sheet(in: window) else { throw Refusal("Messages didn't ask to confirm, so nothing was reported.") }
+        if dryRun {
+            try MessagesWindow.press("Cancel", in: sheet)
+            return "Messages offers to report \(chat.name) as junk. Nothing was reported."
+        }
+        try MessagesWindow.press("Report Junk", in: sheet)
+        return "Reported \(chat.name) as junk and deleted it."
     }
 
     static func isPhone(_ s: String) -> Bool {

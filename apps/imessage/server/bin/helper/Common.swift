@@ -118,6 +118,10 @@ extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
 
+extension Array {
+    var nilIfEmpty: [Element]? { isEmpty ? nil : self }
+}
+
 /// Where a permission of macOS's stands for this helper. macOS keeps the person's answer under the helper's
 /// signature, so it's allowed or denied from then on, and unknown until they answer.
 enum Access { case allowed, denied, unknown }

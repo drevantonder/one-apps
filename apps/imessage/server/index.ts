@@ -156,3 +156,35 @@ export const send = mutation({
     return { to: sent.replace(/^Sent to /, "").replace(/\.$/, "") };
   },
 });
+
+export const delete_message = mutation({
+  description:
+    "Delete one message from the user's Messages on their Mac, as Delete… does in Messages' window. It can't be taken back, and the message is gone from the chat on their Mac: only a message the user asked to delete. It's refused unless exactly one message in the chat says exactly that text (give time as imessage_read gives it where several do), and Messages' window shows only one, so it never deletes another. The window must be open on the Mac, and its person turns on Accessibility for iMessage for the One App in System Settings the first time. With dry_run it finds the message and has Messages ask to delete it, then cancels.",
+  args: {
+    type: "object",
+    required: ["chat", "text"],
+    properties: {
+      chat: { type: "string", description: chatText },
+      text: { type: "string", description: "the message's text, exactly as imessage_read gives it" },
+      time: { type: "string", description: "when it came, as imessage_read gives it: needed where several messages in the chat say the same" },
+      dry_run: { type: "boolean", description: "only check that it's the one message and Messages offers to delete it; delete nothing" },
+    },
+  },
+  returns: { type: "object", properties: { result: { type: "string", description: "What was done" } }, required: ["result"] },
+  handler: async (args, env: Env<"DEVICES">) => ({ result: String(await ask(env, "delete_message", args)) }),
+});
+
+export const report_junk = mutation({
+  description:
+    "Report a chat as junk to Apple and delete it, as Report Junk does in Messages' window. It can't be taken back: only for a chat the user asked to report. Messages offers it only for an iMessage from someone who isn't in Contacts: for a text message (SMS) it's refused, as the carrier takes those, forwarded to 7726. The window must be open on the Mac, and its person turns on Accessibility for iMessage for the One App in System Settings the first time. With dry_run it finds the button and has Messages ask, then cancels.",
+  args: {
+    type: "object",
+    required: ["chat"],
+    properties: {
+      chat: { type: "string", description: chatText },
+      dry_run: { type: "boolean", description: "only check that Messages offers to report it; report nothing" },
+    },
+  },
+  returns: { type: "object", properties: { result: { type: "string", description: "What was done" } }, required: ["result"] },
+  handler: async (args, env: Env<"DEVICES">) => ({ result: String(await ask(env, "report_junk", args)) }),
+});

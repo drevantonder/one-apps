@@ -22,3 +22,10 @@ reading needs Full Disk Access, which macOS never asks for: until the Mac's pers
 One App in System Settings → Privacy & Security → Full Disk Access, a tool says so, with the link that opens it there
 and where the app is. macOS asks on the Mac's screen to let it use Contacts the
 first time it reads, and to let it control Messages the first time it sends. Only the Mac's person can answer these.
+
+`delete_message` deletes one message and `report_junk` reports a chat to Apple as junk and deletes it. Both can't be
+taken back, so only for what the user asked, and both have `dry_run` to check first. They work in Messages' own
+window on the Mac, which must be open there, and macOS asks its person once to turn on Accessibility for iMessage for
+the One App (System Settings → Privacy & Security → Accessibility). Messages offers Report Junk only for an iMessage from
+someone who isn't in Contacts; a text message (SMS) can't be reported to Apple, so `report_junk` refuses it (the
+carrier takes those, forwarded to 7726), but `delete_message` deletes it.
